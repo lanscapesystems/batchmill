@@ -175,7 +175,11 @@ export function QueueTab() {
   function handleHmDestChange(hmId: string, dest: string) {
     const group = hmGroupMap.get(hmId) ?? [hmId];
     if (backend?.connected) {
-      for (const id of group) backend.sendCommand('SetHammermillDestination', id, { destination: dest });
+      // stopped mills sharing the path follow along, where their own flow path reaches it
+      for (const id of group) {
+        const other = backendEqMap.get(id);
+        if (id === hmId || (!other?.destinationLocked && (!dest || other?.destinations?.includes(dest)))) backend.sendCommand('SetHammermillDestination', id, { destination: dest });
+      }
     }
   }
 
@@ -308,8 +312,11 @@ export function QueueTab() {
                   const isBinFull = !!destId && allBins.find(b => b.id === destId)?.levelSwitchState === 'full';
                   const isOff = !(beq?.enabled ?? status !== 'disabled'); // Enable/Disable switch, not the HOA mode
                   const refilling = beq?.refillState;
-                  const label = isOff ? (refilling ? 'Stopping' : 'Disabled') : isBinFull ? 'Bin Full' : refilling ? `Refilling (${refilling.toLowerCase()})` : status === 'running' ? 'Running' : status === 'fault' ? 'Faulted' : 'Stopped';
-                  const dotColor = isOff ? 'var(--fg-dim)' : isBinFull ? 'var(--orange)' : status === 'running' ? 'var(--green)' : status === 'fault' ? 'var(--red)' : 'var(--fg-dim)';
+                  const destChoices = allBins.filter(b => beq?.destinations?.includes(b.id));
+                  const destLocked = !!beq?.destinationLocked;
+                  const inHand = beq?.mode === 'Hand' && status === 'running'; // Hand runs the mill whether enabled or not
+                  const label = inHand ? 'Running (Hand)' : isOff ? (refilling ? 'Stopping' : 'Disabled') : isBinFull ? 'Bin Full' : refilling ? `Refilling (${refilling.toLowerCase()})` : status === 'running' ? 'Running' : status === 'fault' ? 'Faulted' : 'Stopped';
+                  const dotColor = inHand ? 'var(--green)' : isOff ? 'var(--fg-dim)' : isBinFull ? 'var(--orange)' : status === 'running' ? 'var(--green)' : status === 'fault' ? 'var(--red)' : 'var(--fg-dim)';
                   return (
                     <div key={hm.id} className="flex flex-col gap-2 flex-1" style={{ minWidth: 0, fontSize: '12px' }}>
                       <div style={{ color: 'var(--fg-bright)', fontWeight: 600, fontSize: '13px' }}>{beq?.name ?? hm.name}</div>
@@ -329,11 +336,15 @@ export function QueueTab() {
                       </button>
                       <div className="flex flex-col gap-1">
                         <span style={{ color: 'var(--fg-dim)', fontSize: '11px' }}>Destination</span>
-                        <select value={destId} onChange={e => handleHmDestChange(hm.id, e.target.value)}
-                          style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '3px', color: 'var(--fg-bright)', padding: '4px 8px', fontSize: '12px' }}>
+                        <select aria-label={`${beq?.name ?? hm.name} destination`} value={destId} disabled={destLocked}
+                          onChange={e => handleHmDestChange(hm.id, e.target.value)}
+                          style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '3px', color: destLocked ? 'var(--fg-dim)' : 'var(--fg-bright)', padding: '4px 8px', fontSize: '12px', cursor: destLocked ? 'not-allowed' : 'pointer' }}>
                           <option value="">---</option>
-                          {finishedBins.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
+                          {/* a current destination that lost its path still reads correctly, but is not offered */}
+                          {destId && !destChoices.some(b => b.id === destId) && <option value={destId} hidden>{destId} (no flow path)</option>}
+                          {destChoices.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
                         </select>
+                        {destLocked && <span style={{ color: 'var(--fg-dim)', fontSize: '11px' }}>{inHand ? 'Take out of Hand to change' : 'Disable to change'}</span>}
                       </div>
                     </div>
                   );

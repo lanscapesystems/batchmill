@@ -131,6 +131,7 @@ export interface BatchRuntime {
   microUnloading?: boolean;      // belt running into the mixer (after every major and micro is done, or at the start of an abort unload)
   microUnloadRunMs?: number;     // time the belt has run in this unload
   microDelivered?: boolean;      // the belt has been emptied into the mixer
+  microEmptied?: boolean;        // the scale reads empty: the unload route is stopping, delivered once it has
   abortMode?: 'mixUnload' | 'unload'; // an aborted batch with micros on the belt: what to do once the belt is empty
   dischargeStartWeight?: number; // mixer weight when discharge began (credited weight = this minus what is left)
   emptySinceMs?: number;         // when the scale first declared the mixer empty (cleanout time counts from here)
@@ -232,6 +233,8 @@ export interface StateSnapshot {
     position?: { x: number; y: number };
     speed?: number;
     refillState?: string;
+    destinations?: string[];     // hammermills: the bins the flow path reaches
+    destinationLocked?: boolean; // hammermills: not stopped, so the destination cannot change
     gatePosition?: string;
     highCovered?: boolean; // bins: high switch covered (full); undefined = not configured or bypassed
     lowCovered?: boolean;  // bins: low switch covered (above low point); uncovered = empty

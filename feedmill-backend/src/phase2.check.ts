@@ -43,7 +43,7 @@ assert.equal(hm.status, 'fault'); assert.equal(hm.mode, 'Off');
 assert.ok(m.faults.some((f: any) => f.code === 'E-LD-01' && f.active));
 
 // disconnected sensor trips a running motor
-cmd('ResetEquipmentFault', 'HM-1'); m.ioInputs.HM_AI = 50; cmd('SetEquipmentMode', 'HM-1', { mode: 'Hand' }); scan(5);
+cmd('ResetEquipmentFault', 'HM-1'); m.ioInputs.HM_AI = 50; cmd('SetHammermillEnabled', 'HM-1', { enabled: false }); cmd('SetEquipmentMode', 'HM-1', { mode: 'Hand' }); scan(5);
 assert.equal(hm.status, 'running');
 m.aiDisconnected.add('HM_AI'); scan(2);
 assert.equal(hm.status, 'fault'); assert.equal(hm.loadAmps, undefined);
@@ -91,7 +91,7 @@ cmd('SetLoadControl', 'HM-1', { auto: false });
 assert.equal(cmd('SetEquipmentSpeed', 'A-1', { speed: 60 }).accepted, true);
 // autotune: first-order plant (amps follow 0.6 * speed, 3 s lag); relay test finds Kp/Ti, then the PID holds the setpoint
 cmd('ResetEquipmentFault', 'HM-1'); m.aiDisconnected.delete('HM_AI'); delete m.ioOverrides.HM_AI; m.ioInputs.HM_AI = 40;
-cmd('SetEquipmentMode', 'HM-1', { mode: 'Hand' }); a.speed = 66.7; scan(10);
+cmd('SetHammermillEnabled', 'HM-1', { enabled: false }); cmd('SetEquipmentMode', 'HM-1', { mode: 'Hand' }); a.speed = 66.7; scan(10);
 assert.equal(hm.status, 'running'); assert.equal(a.status, 'running');
 hm.config.loadKp = 0; hm.config.loadTiSec = 0;
 let amps = 40; const plant = () => { amps += (0.6 * (a.speed ?? 0) - amps) * 0.1 / 3; m.ioInputs.HM_AI = amps; m.scan(); };

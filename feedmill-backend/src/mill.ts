@@ -60,6 +60,7 @@ type LoadMon = { avgSize: number; avg: MovingAverage; hiWarn: OnDelay; hiPause: 
 interface Refill {
   state: 'STARTING' | 'FILLING' | 'STOPPING';
   path: string[];
+  feeds: string[][]; // each way into the mill, from the source bin down, in flow order
   dest: string;
   startedAt: number;
   fault?: { code: string; message: string };
@@ -172,6 +173,7 @@ export class Mill {
     for (const eq of this.equipment.values()) {
       if (eq.equipmentType === 'hammermill') {
         this.pauseHammermill(eq);
+        if (eq.mode === 'Hand') eq.mode = 'Off'; // Hand runs a mill even when disabled: it must not start by itself
       }
     }
     // gates no longer have Hand (they have P1 / P2): a saved Hand selection becomes Off
@@ -205,6 +207,8 @@ export class Mill {
       }
       this.queue.push(b);
     }
+    // nothing is running after a restart, and power may have been cut with a double-coil gate open
+    for (const g of this.equipment.values()) if (this.holdsBack(g)) this.shutGate(g);
   }
 
   // ── lifecycle ──
@@ -295,11 +299,21 @@ export class Mill {
         if (eq.equipmentType === 'bin' || eq.equipmentType === 'finished_bin') return reject('Bins have no HOA (no motor)');
         const allowed = eq.equipmentType === 'gate' ? ['P1', 'P2', 'Auto', 'Off'] : ['Hand', 'Auto', 'Off'];
         if (!mode || !allowed.includes(mode)) return reject('Invalid mode');
-        // A hammermill mid-refill may be switched Off (HOA): the refill then does its controlled stop.
-        const pausingMill = eq.equipmentType === 'hammermill' && mode === 'Off' && !!eq.owner?.startsWith('REFILL-');
-        if (eq.owner && mode !== 'Auto' && !pausingMill) return reject('Equipment owned by batch ' + eq.owner);
+        // Off needs the users stopped (offBlocker). Hand / P1 / P2 are refused on owned equipment, on anything a running batch
+        // will use, and on an enabled hammermill (its conveyors are locked and stopped). Auto is always accepted.
+        const ownMill = eq.owner === `REFILL-${eq.id}`; // disabled, with its refill still stopping
+        if (mode === 'Off') { const why = this.offBlocker(eq); if (why) return reject(why); }
+        else if (mode !== 'Auto') {
+          if (eq.equipmentType === 'hammermill' && eq.enabled) return reject(`Disable ${eq.id} before switching it to ${mode}`);
+          if (eq.owner && !ownMill) return reject(this.ownedBy(eq));
+          const b = this.runningBatchUsing(eq);
+          if (b) return reject(`Pause batch ${b.id} before switching ${eq.id} to ${mode}`);
+        }
+        if (eq.mode === 'Hand' && mode !== 'Hand') eq.request = false; // a Hand run must not carry on under a lock
         // A tripped motor stays tripped until ResetEquipmentFault; changing mode no longer clears it.
         eq.mode = mode;
+        // leaving Hand, a disabled mill is disabled again
+        if (eq.equipmentType === 'hammermill' && !eq.enabled && mode !== 'Hand' && eq.status !== 'fault') this.pauseHammermill(eq);
         return ok();
       }
 
@@ -403,7 +417,7 @@ export class Mill {
         b.tolHold = undefined; b.dosingError = undefined;
         // micros dosed onto the belt are still there: run the belt into the mixer first, then continue as chosen
         const onBelt = this.hasMicros(b) && !b.microDelivered && b.dosingSteps.some(s => s.micro && s.actual > 0);
-        if (onBelt) { b.abortMode = mode; b.microUnloading = false; b.microUnloadRunMs = 0; b.state = 'DOSING'; }
+        if (onBelt) { b.abortMode = mode; b.microUnloading = false; b.microEmptied = false; b.microUnloadRunMs = 0; b.state = 'DOSING'; }
         else b.state = mode === 'mixUnload' ? 'MIXING' : 'ROUTE_PRECHECK';
         persistBatch(b);
         return ok();
@@ -436,6 +450,8 @@ export class Mill {
         if (!this.bins.some(x => x.id === destination && x.type === 'finished')) return reject('Destination must be a finished bin');
         const mixer = this.findEquipmentByType('mixer');
         if (!mixer || !flowPath(mixer.id, destination, this.connections)) return reject(`No flow path to ${destination}`);
+        const taken = this.batchInUse(b, this.dischargeEquipment(destination)); // the new route has to be free to reserve
+        if (taken) return reject(taken);
         b.destination = destination;
         persistBatch(b);
         return ok();
@@ -516,9 +532,13 @@ export class Mill {
         if (!eq || eq.equipmentType !== 'hammermill') return reject('Hammermill not found');
         if (cmd.parameters?.enabled) {
           if (!this.estopOk()) return reject('E-stop active'); if (this.outputForcesActive()) return reject('Clear the forced outputs first');
+          if (eq.mode === 'Hand') return reject(`Take ${eq.id} out of Hand before enabling it`); // it would lock the conveyors it is feeding
+          const taken = this.inUse(`REFILL-${eq.id}`, this.millPlan(eq).ids);
+          if (taken) { this.raiseFault(eq.id, 'CRITICAL', `${eq.name}: cannot enable, ${taken}`, 'E-HM-04'); return reject(taken); }
           this.enableHammermill(eq);
-        } else if (eq.owner?.startsWith('REFILL-')) eq.enabled = false; // mid-refill: the refill does its controlled stop
+        } else if (this.refills.has(eq.id)) eq.enabled = false; // mid-refill: the refill does its controlled stop
         else this.pauseHammermill(eq);
+        this.syncMillLocks();
         return ok();
       }
 
@@ -610,6 +630,9 @@ export class Mill {
         const eq = this.equipment.get(cmd.targetId ?? '');
         if (!eq || eq.equipmentType !== 'hammermill') return reject('Hammermill not found');
         const dest = (cmd.parameters?.destination as string) ?? '';
+        if (dest === (eq.config.destination ?? '')) return ok();
+        if (this.destinationLocked(eq)) return reject(`Stop ${eq.name} to change its destination`);
+        if (dest && !this.hammermillDestinations(eq.id).includes(dest)) return reject(`No flow path from ${eq.name} to ${dest}`);
         eq.config.destination = dest;
         this.persistConfig();
         return ok();
@@ -864,7 +887,7 @@ export class Mill {
         if (!id) return reject('Missing targetId');
         const eq = this.equipment.get(id);
         if (!eq) return reject('Unknown equipment');
-        if (eq.owner) return reject('Equipment owned by batch ' + eq.owner);
+        if (eq.owner) return reject(this.ownedBy(eq));
         this.equipment.delete(id);
         this.connections = this.connections.filter(c => c.from !== id && c.to !== id);
         this.bins = this.bins.filter(b => b.id !== id);
@@ -879,6 +902,11 @@ export class Mill {
         if (!p) return reject('Missing parameters');
         if (p.config?.notTracked === true && !(eq.equipmentType === 'bin' && feedsOnlyHammermill(eq.id, this.connections, id => this.equipment.get(id)?.equipmentType)))
           return reject('A bin can be Not tracked only if it discharges only to a hammermill');
+        const newDest = p.config?.destination;
+        if (eq.equipmentType === 'hammermill' && newDest && newDest !== eq.config.destination) {
+          if (this.destinationLocked(eq)) return reject(`Stop ${eq.name} to change its destination`);
+          if (!this.hammermillDestinations(eq.id).includes(String(newDest))) return reject(`No flow path from ${eq.name} to ${newDest}`);
+        }
         const renaming = !!p.newId && p.newId !== eq.id;
         if (renaming && this.equipment.has(p.newId!)) return reject('ID already in use');
         if (renaming && eq.owner) return reject('Cannot rename owned equipment');
@@ -1173,6 +1201,7 @@ export class Mill {
     this.readRealInputs(ioState);
     this.checkScaleFaults();
     this.checkLevelSensors();
+    this.syncMillLocks();
     this.updateRefills();
     this.updateEquipmentStates();
     this.updateLoadMonitors();
@@ -1311,25 +1340,53 @@ export class Mill {
     const order: EquipmentRuntime[] = [];
     const visit = (id: string) => {
       const eq = this.equipment.get(id);
-      if (!eq || seen.has(id) || !this.isMotor(eq)) return;
+      if (!eq || seen.has(id) || (!this.isMotor(eq) && eq.equipmentType !== 'gate')) return;
       seen.add(id);
       for (const c of this.connections) if (c.from === id) visit(c.to);
-      order.push(eq);
+      if (this.isMotor(eq)) order.push(eq);
     };
     for (const id of this.equipment.keys()) visit(id);
     return order;
   }
 
-  // Nested run permissive: a motor may only run while every motor it feeds is running.
-  private downstreamRunning(eq: EquipmentRuntime): boolean {
-    if (eq.equipmentType === 'mixer') return true; // it holds its product, so it batches and mixes with the discharge conveyors stopped
-    for (const c of this.connections) {
-      if (c.from !== eq.id) continue;
-      const next = this.equipment.get(c.to);
-      // the micros conveyor stays stopped while the micro augers dose onto it (it only runs to unload), so it is no permissive
-      if (next && this.isMotor(next) && next.equipmentType !== 'micro_drag' && !next.runCmd) return false;
+  // The motors that `id` discharges onto, looking through gates. A diverter (both outlets connected) passes only to the
+  // outlet it sits at; null = a diverter between outlets, so nothing is known to be safe to feed.
+  private motorsFed(id: string, seen = new Set<string>([id])): EquipmentRuntime[] | null {
+    let outs = this.connections.filter(c => c.from === id);
+    const gate = this.equipment.get(id);
+    if (gate?.equipmentType === 'gate' && new Set(outs.map(c => c.fromPort)).size > 1) {
+      const port = gate.gatePosition === 'open' ? 'out1' : gate.gatePosition === 'closed' ? 'out2' : undefined;
+      if (!port) return null;
+      outs = outs.filter(c => c.fromPort === port);
     }
-    return true;
+    const found: EquipmentRuntime[] = [];
+    for (const c of outs) {
+      const next = this.equipment.get(c.to);
+      if (!next) continue;
+      if (this.isMotor(next)) found.push(next);
+      else if (next.equipmentType === 'gate' && !seen.has(next.id)) {
+        seen.add(next.id);
+        const beyond = this.motorsFed(next.id, seen);
+        if (!beyond) return null;
+        found.push(...beyond);
+      }
+    }
+    return found;
+  }
+
+  // Nested run permissive: every motor `id` feeds (through any gates) is running. The micros conveyor stays stopped while
+  // the micro augers dose onto it (it only runs to unload), so it is no permissive.
+  private fedRunning(id: string): boolean {
+    const fed = this.motorsFed(id);
+    return !!fed && fed.every(m => m.equipmentType === 'micro_drag' || m.runCmd);
+  }
+
+  // A gate holding material back that failed to close: the conveyor below it must not carry on drawing from above.
+  private stuckGateAbove(eq: EquipmentRuntime): boolean {
+    if (eq.equipmentType !== 'auger' && eq.equipmentType !== 'micro_drag') return false;
+    return Array.from(this.equipment.values()).some(g => g.status === 'fault'
+      && (g.faultReason === 'Gate close timeout' || (g.gateLast === 'close' && g.faultReason === 'Motor starter feedback timeout'))
+      && this.holdsBack(g) && !!this.motorsFed(g.id)?.includes(eq));
   }
 
   // Reads the io_daemon's state file (ethercat-rt/io_daemon.c), which counts
@@ -1406,6 +1463,8 @@ export class Mill {
   // (on-delay) and stop (off-delay) timers. The stop timers are nested: a motor's stop delay only runs once every
   // motor feeding it that is itself stopping has finished stopping, so the delays add up down the line.
   private motorRunLogic(eq: EquipmentRuntime) {
+    // enable / disable is only a hammermill's automatic switch: Hand runs it either way
+    if (eq.equipmentType === 'hammermill' && eq.mode === 'Hand' && eq.status === 'disabled') eq.status = 'not_running';
     this.motorFeedback(eq); // a feedback fault drops the run command in this same scan
     const usable = eq.status !== 'fault' && eq.status !== 'disabled';
 
@@ -1457,7 +1516,8 @@ export class Mill {
   // Nested run permissive: a motor may only run while every motor it feeds is running. If one stops or faults,
   // everything feeding it drops out at once (no stop delay) and restarts, after its start delay, when it is running again.
   private motorInterlock(eq: EquipmentRuntime) {
-    if (eq.mode !== 'Hand' && !this.downstreamRunning(eq)) { // Hand ignores the permissive
+    // the mixer holds its product, so it batches and mixes with the discharge conveyors stopped; Hand ignores the permissive
+    if (eq.mode !== 'Hand' && ((eq.equipmentType !== 'mixer' && !this.fedRunning(eq.id)) || this.stuckGateAbove(eq))) {
       eq.runCmd = false;
       eq.startTimerMs = 0;
       eq.stopTimerMs = 0;
@@ -1471,13 +1531,10 @@ export class Mill {
   }
 
   private upstreamStopping(eq: EquipmentRuntime): boolean {
-    for (const c of this.connections) {
-      if (c.to !== eq.id) continue;
-      const prev = this.equipment.get(c.from);
-      // the mixer timing out holds nothing up: the conveyors after it stop on their own delays
-      if (prev && this.isMotor(prev) && prev.equipmentType !== 'mixer' && prev.runCmd && !prev.request && eq.equipmentType !== 'micro_drag') return true;
-    }
-    return false;
+    if (eq.equipmentType === 'micro_drag') return false;
+    // the mixer timing out holds nothing up: the conveyors after it stop on their own delays
+    return Array.from(this.equipment.values()).some(prev => this.isMotor(prev) && prev.equipmentType !== 'mixer'
+      && prev.runCmd && !prev.request && !!this.motorsFed(prev.id)?.includes(eq));
   }
 
   // The PLC's motor status word (DisWd): off / auto stopped / auto running / hand running / bypass / fault / alarm, applied
@@ -1784,6 +1841,8 @@ export class Mill {
     const single = !closeOutput;
     let want: 'open' | 'close' | undefined = eq.mode === 'P1' ? 'open' : eq.mode === 'P2' ? 'close'
       : eq.mode === 'Auto' ? (eq.owner && eq.request ? (eq.gatePort === 2 ? 'close' : 'open') : single ? 'close' : eq.gateLast) : undefined;
+    // a gate that holds material back is interlocked like a motor: in Auto it is only open while everything it feeds runs
+    if (want === 'open' && eq.mode === 'Auto' && this.holdsBack(eq) && !this.fedRunning(eq.id)) want = 'close';
     if (want && eq.mode !== 'Off') eq.gateLast = want;
     // E-stop: only a motorized gate is shut off (its output drops, and it carries on once the e-stop is released); valves keep their state.
     if (motor && !this.estopOk()) want = undefined;
@@ -1853,7 +1912,9 @@ export class Mill {
         }
       } else if (openFb) eq.gatePosition = 'open';
       else if (closedFb) eq.gatePosition = 'closed';
-      else if (openFb === undefined && closedFb === undefined) { /* no sensors, keep last known */ }
+      else if (openFb === undefined && closedFb === undefined) {
+        if (single && openOutput) eq.gatePosition = 'closed'; // a de-energized single-coil valve has sprung back to P2
+      } // other gates with no sensors keep the last known position
       else eq.gatePosition = 'unknown';
       eq.positionTimerMs = 0;
     }
@@ -1889,20 +1950,137 @@ export class Mill {
     return undefined;
   }
 
-  // PLC HOA: a sequence only drives equipment that is in Auto; anything else holds the batch with a reason (nothing is claimed).
+  // PLC HOA: a sequence only drives equipment that is in Auto (or can use an Off gate as it stands); anything else holds
+  // the batch with a reason (nothing is claimed).
   private batchHold(b: BatchRuntime): string | null {
-    const need: (EquipmentRuntime | undefined)[] = [];
-    if (['READY', 'DOSING', 'MIXING'].includes(b.state)) need.push(this.findEquipmentByType('mixer'));
+    for (const [route, end] of this.stageRoutes(b)) {
+      const bad = this.manualIn(route, end, b.id);
+      if (bad) return `Waiting: ${bad.id} is not in Auto`;
+    }
+    return null;
+  }
+
+  // The first device on a route (ending at `end`) that a sequence cannot use in its present mode. What `ownerId` already
+  // owns is skipped: it cannot leave Auto.
+  private manualIn(route: EquipmentRuntime[], end: string, ownerId?: string): EquipmentRuntime | undefined {
+    return route.find((e, i) => e.mode !== 'Auto' && (!ownerId || e.owner !== ownerId) && !this.usableOff(e, route[i + 1]?.id ?? end));
+  }
+
+  // A gate left Off can be used where it only has to stay put: it holds no material back (such a gate must open and shut)
+  // and it already sits on the outlet the route needs.
+  private usableOff(g: EquipmentRuntime, next: string): boolean {
+    return g.equipmentType === 'gate' && g.mode === 'Off' && !this.holdsBack(g)
+      && g.gatePosition === (this.gatePortToward(g, next) === 2 ? 'closed' : 'open');
+  }
+
+  // An Off gate a sequence is using that has left the position it was asked to be in: nothing can drive it back.
+  private offGateMoved(route: EquipmentRuntime[]): EquipmentRuntime | undefined {
+    return route.find(e => e.equipmentType === 'gate' && e.mode === 'Off' && !this.pathReady(e.id));
+  }
+
+  // What the batch's current stage requests, as routes in flow order with where each one ends.
+  private stageRoutes(b: BatchRuntime): [EquipmentRuntime[], string][] {
+    const mixer = this.findEquipmentByType('mixer');
+    const need: [EquipmentRuntime[], string][] = [];
+    if (mixer && ['READY', 'DOSING', 'MIXING'].includes(b.state)) need.push([[mixer], '']);
     if (b.state === 'DOSING') {
-      if (!b.unloading) for (const i of this.activeStepIdx(b)) { const st = b.dosingSteps[i]; if (st?.augerId) need.push(this.equipment.get(st.augerId)); }
-      if (b.microUnloading || b.unloading) need.push(this.microConveyor(b));
-      else if (this.activeStepIdx(b).length === 0 && this.hasMicros(b) && !b.microDelivered) need.push(this.microConveyor(b));
+      if (!b.unloading) for (const i of this.activeStepIdx(b)) {
+        const st = b.dosingSteps[i];
+        if (st) need.push([this.feedRoute(st), (st.micro ? st.conveyorId : mixer?.id) ?? '']);
+      }
+      if (b.microUnloading || b.unloading || (this.activeStepIdx(b).length === 0 && this.hasMicros(b) && !b.microDelivered)) {
+        const conv = this.microConveyor(b);
+        if (conv) need.push([this.unloadRoute(conv), mixer?.id ?? '']);
+      }
     }
-    if (['ROUTE_PRECHECK', 'DISCHARGING'].includes(b.state)) {
-      need.push(...this.dischargeEquipment(b.destination));
+    if (['ROUTE_PRECHECK', 'DISCHARGING'].includes(b.state)) need.push([this.dischargeEquipment(b.destination), b.destination]);
+    return need;
+  }
+
+  // Equipment can be switched Off only once every hammermill using it is disabled (and done stopping: a holding gate switched
+  // Off mid-stop would never shut, leaving the conveyors below it running) and the batch using it is paused.
+  private offBlocker(eq: EquipmentRuntime): string | null {
+    const mills = Array.from(this.equipment.values()).filter(m => m.equipmentType === 'hammermill' && (m.enabled || this.refills.has(m.id)) && this.millPlan(m).ids.includes(eq.id));
+    const mill = mills.find(m => m.enabled) ?? mills[0]; // name the one the operator still has to act on
+    if (mill) return mill.enabled ? `Disable ${mill.id} before switching ${eq.id} Off` : `Wait for ${mill.id} to finish stopping before switching ${eq.id} Off`;
+    const b = this.runningBatchUsing(eq);
+    return b ? `Pause batch ${b.id} before switching ${eq.id} Off` : null;
+  }
+
+  // The active batch, if it is not paused (or held after an abort) and owns or will use this equipment.
+  private runningBatchUsing(eq: EquipmentRuntime): BatchRuntime | undefined {
+    const b = this.activeBatch;
+    return b && !['PAUSED', 'ABORTED_HOLD'].includes(b.state) && (eq.owner === b.id || this.batchEquipment(b).some(e => e?.id === eq.id)) ? b : undefined;
+  }
+
+  private ownedBy(e: EquipmentRuntime): string {
+    const owner = e.owner ?? '';
+    return `${e.id} is ${owner.startsWith('REFILL-') ? `locked by hammermill ${owner.slice(7)}` : `in use by batch ${owner}`}`;
+  }
+
+  // The first of these that another sequence holds, described; null = all free. A mill holds what it has locked; the active
+  // batch also holds everything it will use until it finishes (paused included), which leaves the operator's modes free.
+  private inUse(ownerId: string, list: (EquipmentRuntime | string | undefined)[]): string | null {
+    const millOf = (id: string) => (id.startsWith('REFILL-') ? this.equipment.get(id.slice(7)) : undefined);
+    const mill = millOf(ownerId);
+    const b = this.activeBatch;
+    const batchHolds = b && b.id !== ownerId ? new Set(this.batchEquipment(b).map(e => e?.id)) : undefined;
+    for (const item of list) {
+      const e = typeof item === 'string' ? this.equipment.get(item) : item;
+      if (!e) continue;
+      const other = e.owner ? millOf(e.owner) : undefined;
+      if (e.owner && e.owner !== ownerId && !(mill && other && this.millsShare(mill, other, e.id))) return this.ownedBy(e);
+      if (batchHolds?.has(e.id)) return `${e.id} is reserved by batch ${b!.id}`;
     }
-    const bad = need.find(e => e && e.owner !== b.id && e.mode !== 'Auto'); // equipment the batch already owns cannot leave Auto
-    return bad ? `Waiting: ${bad.id} is not in Auto` : null;
+    return null;
+  }
+
+  // A mill locks its whole route while it is enabled (or its refill is still stopping). What is already locked stays with
+  // that mill: shared discharge belongs to the first one and passes on when it lets go, later mills lock only the rest.
+  private syncMillLocks() {
+    const holds = Array.from(this.equipment.values())
+      .filter(m => m.equipmentType === 'hammermill' && (m.enabled || this.refills.has(m.id)))
+      .map(m => ({ owner: `REFILL-${m.id}`, ids: new Set(this.millPlan(m).ids) }));
+    for (const e of this.equipment.values()) {
+      if (e.owner && !e.owner.startsWith('REFILL-')) continue; // a batch's
+      if (holds.some(h => h.owner === e.owner && h.ids.has(e.id))) continue;
+      const next = holds.find(h => h.ids.has(e.id))?.owner;
+      if (e.owner && !next) {
+        if (this.holdsBack(e)) this.shutGate(e);
+        e.request = false;
+      }
+      e.owner = next;
+    }
+  }
+
+  // What a mill's refill uses: every id, and for the discharge side the outlet each gate needs (0 = not a gate).
+  private millPlan(hm: EquipmentRuntime): { ids: string[]; discharge: Map<string, number> } {
+    const path = this.refillPath(hm);
+    if (!path) return { ids: [hm.id, ...this.feedLines(hm.id).flat()], discharge: new Map() };
+    const discharge = new Map(path.downstream.map((id, i): [string, number] => {
+      const e = this.equipment.get(id);
+      return [id, e?.equipmentType === 'gate' ? this.gatePortToward(e, path.downstream[i + 1] ?? path.dest) ?? 1 : 0];
+    }));
+    return { ids: this.refillIds(hm, path), discharge };
+  }
+
+  // Two mills may use the same discharge equipment as long as the second needs no gate moved from where the first has it.
+  private millsShare(a: EquipmentRuntime, b: EquipmentRuntime, id: string): boolean {
+    const port = this.millPlan(a).discharge.get(id);
+    return port !== undefined && port === this.millPlan(b).discharge.get(id);
+  }
+
+  private batchInUse(b: BatchRuntime, list: (EquipmentRuntime | undefined)[]): string | null {
+    const taken = this.inUse(b.id, list);
+    if (taken) this.raiseFault('BATCH', 'CRITICAL', `Batch ${b.id}: ${taken}`, 'E-BA-07');
+    return taken;
+  }
+
+  // Everything a batch requests over its whole run.
+  private batchEquipment(b: BatchRuntime): (EquipmentRuntime | undefined)[] {
+    const conv = this.microConveyor(b);
+    return [this.findEquipmentByType('mixer'), ...b.dosingSteps.flatMap(st => this.feedRoute(st)),
+      ...(conv ? this.unloadRoute(conv) : []), ...this.dischargeEquipment(b.destination)];
   }
 
   private advanceBatch() {
@@ -1914,6 +2092,10 @@ export class Mill {
       // equipment this batch owns tripped: stop and wait (Resume after the operator resets it) instead of feeding blind
       const tripped = Array.from(this.equipment.values()).find(e => e.owner === b.id && e.status === 'fault');
       if (tripped) { this.pauseActiveBatch(); b.faultReason = `${tripped.id} faulted - reset it, then Resume`; return; }
+      const moved = this.offGateMoved(Array.from(this.equipment.values()).filter(e => e.owner === b.id));
+      if (moved) { this.pauseActiveBatch(); b.faultReason = `${moved.id} is Off and out of position - set it to Auto, then Resume`; return; }
+      const taken = this.batchInUse(b, this.stageRoutes(b).flatMap(([route]) => route));
+      if (taken) { this.pauseActiveBatch(); b.faultReason = taken; return; }
       const hold = this.batchHold(b);
       if (hold) { b.faultReason = hold; return; }
       if (b.faultReason?.endsWith('is not in Auto')) b.faultReason = undefined;
@@ -1933,7 +2115,7 @@ export class Mill {
         b.state = 'DOSING';
         b.dosingIndex = 0;
         b.microIndex = this.majorCount(b);
-        b.microUnloading = false; b.microUnloadRunMs = 0; b.microDelivered = false;
+        b.microUnloading = false; b.microUnloadRunMs = 0; b.microDelivered = false; b.microEmptied = false;
         this.requestMixer(b);
         break;
       }
@@ -1963,7 +2145,6 @@ export class Mill {
           break;
         }
         b.faultReason = undefined;
-        this.requestDischargeGates(b);
         const scale = this.getMixerScale();
         b.dischargeStartWeight = scale?.valid ? scale.weight : undefined;
         b.emptySinceMs = undefined;
@@ -1982,12 +2163,8 @@ export class Mill {
           this.initiateEquipmentStop(b.id);
           break;
         }
-        const gates = this.requestDischargeGates(b);
-        if (!gates.every(g => this.pathReady(g.id))) { b.dischargeStartTime = this.clockMs; break; } // wait for the gate(s) to reach the destination's outlet
-        // then the conveyors on the route; time spent starting them counts toward neither the timeout nor the cleanout
-        // shortcut: a mixer outlet gate ahead of a conveyor would open before it runs; order those if such a plant appears
-        const conveyors = this.requestDischargeMotors(b);
-        if (!conveyors.every(c => this.pathReady(c.id))) { b.dischargeStartTime = this.clockMs; b.emptySinceMs = undefined; break; }
+        // gates and conveyors start in order; the time that takes counts toward neither the timeout nor the cleanout
+        if (!this.requestRoute(b.id, this.dischargeEquipment(b.destination), b.destination)) { b.dischargeStartTime = this.clockMs; b.emptySinceMs = undefined; break; }
         const scale = this.getMixerScale();
         if (!scale || !scale.valid) { b.faultReason = 'Waiting: mixer scale invalid'; break; }
         if (b.faultReason === 'Waiting: mixer scale invalid') b.faultReason = undefined;
@@ -2033,6 +2210,7 @@ export class Mill {
 
       case 'PAUSING': {
         // PAUSED does not wait for the mixer: it times out there, and Resume picks it up still running
+        this.initiateEquipmentStop(b.id); // again each scan: motors below a holding gate drop once it is shut
         if (this.allOwnedEquipmentStopped(b.id, 'mixer')) {
           this.releaseEquipment(b.id);
           b.state = 'PAUSED';
@@ -2070,23 +2248,71 @@ export class Mill {
     return path.slice(1).map(id => this.equipment.get(id)).filter((e): e is EquipmentRuntime => !!e && (e.equipmentType === 'gate' || this.isMotor(e)));
   }
 
-  // Each gate on the route is told which outlet leads on to the next hop.
-  private requestDischargeGates(b: BatchRuntime): EquipmentRuntime[] {
-    const mixer = this.findEquipmentByType('mixer');
-    const path = (mixer && flowPath(mixer.id, b.destination, this.connections)) || [];
-    const gates = this.dischargeEquipment(b.destination).filter(e => e.equipmentType === 'gate');
-    for (const g of gates) {
-      g.owner = b.id;
-      g.request = true;
-      g.gatePort = this.gatePortToward(g, path[path.indexOf(g.id) + 1]) ?? 1;
-    }
-    return gates;
+  // Requests one gate (towards `next`) or motor for a batch or refill; true once it is in position / running.
+  private requestOne(ownerId: string, e: EquipmentRuntime, next: string): boolean {
+    e.owner ??= ownerId; e.request = true; // shared mill discharge keeps its first owner until that refill hands it over
+    if (e.equipmentType === 'gate') e.gatePort = this.gatePortToward(e, next) ?? 1;
+    return this.pathReady(e.id);
   }
 
-  private requestDischargeMotors(b: BatchRuntime): EquipmentRuntime[] {
-    const motors = this.dischargeEquipment(b.destination).filter(e => this.isMotor(e));
-    for (const m of motors) { m.owner = b.id; m.request = true; }
-    return motors;
+  private steers(e: EquipmentRuntime) { return e.equipmentType === 'gate' && this.augerFed(e.id); }
+
+  // Gates fed by an auger only steer what it delivers: they move before anything on the route starts.
+  private steerRoute(ownerId: string, route: EquipmentRuntime[], end: string): boolean {
+    let ready = true;
+    route.forEach((e, i) => { if (this.steers(e) && !this.requestOne(ownerId, e, route[i + 1]?.id ?? end)) ready = false; });
+    return ready;
+  }
+
+  // Starts a route (in flow order): the steering gates first, then everything else from the far end back, each once what it
+  // feeds is ready. A gate waiting its turn is held shut. Returns true when the whole route is ready.
+  // go = false: something elsewhere in the sequence is not ready yet, so nothing past the steering gates is requested.
+  private requestRoute(ownerId: string, route: EquipmentRuntime[], end: string, go = true): boolean {
+    let ready = this.steerRoute(ownerId, route, end) && go;
+    for (let i = route.length - 1; i >= 0; i--) {
+      const e = route[i];
+      if (this.steers(e)) continue;
+      if (ready) ready = this.requestOne(ownerId, e, route[i + 1]?.id ?? end);
+      else if (this.holdsBack(e) && (!e.owner || e.owner === ownerId)) this.shutGate(e); // never one another refill is using
+    }
+    return ready;
+  }
+
+  // Gates that hold material back shut first; each motor below one keeps its request until that gate is shut (a faulted gate
+  // cannot, so it does not keep the motor), then runs out through its stop delay. Other gates stay put until released.
+  // Call every scan while stopping.
+  private stopRoute(route: EquipmentRuntime[]) {
+    const closing = route.filter(g => {
+      if (!this.holdsBack(g)) return false;
+      this.shutGate(g);
+      return g.status !== 'fault' && !this.pathReady(g.id);
+    });
+    for (const m of route) if (this.isMotor(m) && !closing.some(g => flowPath(g.id, m.id, this.connections))) m.request = false;
+  }
+
+  // Stops a route and, once its motors have stopped and its holding gates are shut, releases all of it (a single-coil gate
+  // then shuts). Call every scan until true.
+  private stopAndRelease(route: EquipmentRuntime[]): boolean {
+    this.stopRoute(route);
+    if (route.some(e => this.isMotor(e) ? e.runCmd : this.holdsBack(e) && !this.pathReady(e.id))) return false;
+    for (const e of route) { e.owner = undefined; e.request = false; }
+    return true;
+  }
+
+  // P2 is the shut side of a gate that holds a bin back; gateLast keeps a double-coil gate there after it is released.
+  private shutGate(g: EquipmentRuntime) { g.gatePort = 2; g.gateLast = 'close'; }
+  private canShut(g: EquipmentRuntime) { return !this.connections.some(c => c.from === g.id && c.fromPort === 'out2'); }
+  // A gate no auger feeds (under a bin or the mixer, or after another kind of conveyor) that has a shut side holds material back.
+  private holdsBack(g: EquipmentRuntime) {
+    return g.equipmentType === 'gate' && this.canShut(g) && !this.augerFed(g.id) && this.connections.some(c => c.from === g.id && c.fromPort === 'out1');
+  }
+  private augerFed(id: string, seen = new Set<string>()): boolean {
+    seen.add(id);
+    return this.connections.some(c => {
+      if (c.to !== id || seen.has(c.from)) return false;
+      const t = this.equipment.get(c.from)?.equipmentType;
+      return t === 'auger' || (t === 'gate' && this.augerFed(c.from, seen));
+    });
   }
 
   private emptyLbs() { return Number(this.globalConfig.mixerEmptyLbs ?? 10); }
@@ -2097,6 +2323,8 @@ export class Mill {
     if (this.outputForcesActive()) return 'forced outputs are active';
     const mixer = this.findEquipmentByType('mixer');
     if (!mixer) return 'no mixer configured';
+    const taken = this.batchInUse(b, this.batchEquipment(b));
+    if (taken) return taken;
     if (mixer.mode !== 'Auto') return `${mixer.id} is not in Auto`;
     if (mixer.status === 'fault') return `${mixer.id} is faulted`;
     if (!mixer.config.scaleId) return 'the mixer has no scale assigned';
@@ -2108,8 +2336,12 @@ export class Mill {
       if (!st.sourceBinId || !this.equipment.has(st.sourceBinId)) return `no source bin for ${st.ingredientName}`;
       const a = st.augerId ? this.equipment.get(st.augerId) : undefined;
       if (!a) return `no auger below ${st.sourceBinId}`;
-      if (a.mode !== 'Auto') return `${a.id} is not in Auto`;
-      if (a.status === 'fault') return `${a.id} is faulted`;
+      if (a.equipmentType === 'gate' && !this.canShut(a)) return `${a.id} meters ${st.sourceBinId}, so nothing may be connected to its P2 (the shut side)`;
+      const route = this.feedRoute(st);
+      const manual = this.manualIn(route, (st.micro ? this.findMicroConveyor(a.id) : mixer.id) ?? '');
+      if (manual) return `${manual.id} is not in Auto`;
+      const tripped = route.find(e => e.status === 'fault');
+      if (tripped) return `${tripped.id} is faulted`;
       const conv = this.findMicroConveyor(a.id);
       if (!st.micro && conv) return `${st.ingredientName} is in the major list but ${a.id} feeds the micros conveyor ${conv}`;
       if (st.micro && !conv) return `${st.ingredientName} is a micro but ${a.id} does not feed a micros conveyor`;
@@ -2118,8 +2350,11 @@ export class Mill {
     if (mconvIds.size > 1) return 'the micro ingredients feed different micros conveyors';
     const mconv = this.microConveyor(b);
     if (mconv) {
-      if (mconv.mode !== 'Auto') return `${mconv.id} is not in Auto`;
-      if (mconv.status === 'fault') return `${mconv.id} is faulted`;
+      const route = this.unloadRoute(mconv);
+      const manual = this.manualIn(route, mixer.id);
+      if (manual) return `${manual.id} is not in Auto`;
+      const tripped = route.find(e => e.status === 'fault');
+      if (tripped) return `${tripped.id} is faulted`;
       const ms = this.stepScale(b.dosingSteps.find(s => s.micro)!);
       if (!mconv.config.scaleId) return `${mconv.id} has no scale assigned`;
       if (!ms || !ms.valid) return 'micros scale invalid';
@@ -2132,8 +2367,9 @@ export class Mill {
     if (lvl === 'fault') return `${b.destination} level sensors disagree`;
     const path = flowPath(mixer.id, b.destination, this.connections);
     if (!path) return `no flow path from ${mixer.id} to ${b.destination}`;
+    const manual = this.manualIn(this.dischargeEquipment(b.destination), b.destination);
+    if (manual) return `${manual.id} is not in Auto`;
     for (const e of this.dischargeEquipment(b.destination)) {
-      if (e.mode !== 'Auto') return `${e.id} is not in Auto`;
       if (e.status === 'fault' || e.status === 'disabled') return `${e.id} is ${e.status === 'fault' ? 'faulted' : 'disabled'}`;
     }
     return null;
@@ -2181,7 +2417,12 @@ export class Mill {
     const first = b.dosingSteps.find(s => s.micro);
     if (!conv || !first) { b.microDelivered = true; this.afterMicroUnload(b); return; }
     if (!b.microUnloading) { b.microUnloading = true; b.microUnloadRunMs = 0; persistBatch(b); }
-    conv.owner = b.id; conv.request = true;
+    const route = this.unloadRoute(conv);
+    if (b.microEmptied) { // empty: carry on once the route has stopped
+      if (this.stopAndRelease(route)) { b.microEmptied = b.microUnloading = false; b.microDelivered = true; this.afterMicroUnload(b); }
+      return;
+    }
+    this.requestRoute(b.id, route, this.findEquipmentByType('mixer')?.id ?? '');
     if (conv.runCmd) b.microUnloadRunMs = (b.microUnloadRunMs ?? 0) + this.dtMs;
     const scale = this.stepScale(first);
     if (!scale || !scale.valid) { b.faultReason = 'Waiting: micros scale invalid'; return; }
@@ -2189,10 +2430,9 @@ export class Mill {
     const minMs = delayMs(conv.config.unloadMinSec, 10);
     if (b.faultReason?.startsWith(MICRO_BELOW_ZERO)) b.faultReason = undefined; // re-judged every scan, like the mixer
     if ((b.microUnloadRunMs ?? 0) >= minMs && Math.abs(scale.weight) < this.microZeroLbs(conv)) { // motion ignored: the belt is running
-      conv.request = false; // stops through its own stop delay
-      b.microUnloading = false; b.microDelivered = true;
+      b.microEmptied = true;
+      this.stopRoute(route);
       if (b.faultReason === MICRO_NOT_EMPTY) b.faultReason = undefined;
-      this.afterMicroUnload(b);
       return;
     }
     const limit = delayMs(conv.config.failedToEmptySec, 60);
@@ -2213,7 +2453,9 @@ export class Mill {
     const step = b.dosingSteps[idx];
     const prevStepState = step.state;
     const binEq = this.equipment.get(step.sourceBinId);
-    const auger = step.augerId ? this.equipment.get(step.augerId) : undefined;
+    const route = this.feedRoute(step);
+    const auger = this.equipment.get(step.augerId ?? ''); // the metering device: an auger, or a gate with no auger below it
+    const target = (step.micro ? step.conveyorId : this.findEquipmentByType('mixer')?.id) ?? '';
     const hasAnalogSpeed = !!this.speedOutput(auger);
     const freefall = (binEq?.config.freefall as number) ?? 0;
     const slowFeedLbs = (hasAnalogSpeed && (binEq?.config.slowFeedLbs as number)) ? (binEq!.config.slowFeedLbs as number) : 0;
@@ -2246,7 +2488,7 @@ export class Mill {
       }
 
       case 'baseline': {
-        if (auger) { auger.owner = b.id; auger.request = true; }
+        this.requestRoute(b.id, route, target);
         step.state = 'feeding';
         break;
       }
@@ -2255,14 +2497,13 @@ export class Mill {
         if (!scaleOk) {
           // lost the weight while feeding: stop the feeder and pause; Resume once the scale is back
           step.clean = false;
-          if (auger) auger.request = false;
           this.pauseActiveBatch();
           b.faultReason = `${step.micro ? 'Micros' : 'Mixer'} scale invalid - restore it, then Resume`;
           return;
         }
         if (step.micro && !this.checkMicroCapacity(b, step, scale!.weight)) return;
         if (!step.micro && !this.checkMixerCapacity(b, step, scale!.weight)) return;
-        if (auger) { auger.owner = b.id; auger.request = true; }
+        const feeding = this.requestRoute(b.id, route, target); // true once every gate is in position and every motor runs
         step.actual = Math.max(0, scale!.weight - step.baselineWeight);
         const remaining = step.target - step.actual;
         if (hasAnalogSpeed) {
@@ -2273,12 +2514,12 @@ export class Mill {
         }
         // Failed to achieve weight (PLC): the bin's total feed time for this step; 0 = off
         const failedMs = delayMs(binEq?.config.failedToAchieveSec, 0);
-        if (failedMs > 0 && auger?.runCmd && (step.augerRunMs ?? 0) >= failedMs) {
+        if (failedMs > 0 && feeding && (step.augerRunMs ?? 0) >= failedMs) {
           this.dosingProblem(b, step, `${step.sourceBinId} failed to achieve the weight in time`, idx);
           return;
         }
         // No-flow watchdog: once the auger has run for the bin's delay, the weight must keep rising
-        if (auger?.runCmd) {
+        if (feeding) {
           step.augerRunMs = (step.augerRunMs ?? 0) + this.dtMs;
           const delay = delayMs(binEq?.config.noProgressDelaySec, 60);
           if (step.augerRunMs >= delay) {
@@ -2298,7 +2539,7 @@ export class Mill {
         }
         // Freefall cutoff
         if (step.actual >= step.target - freefall) {
-          if (auger) auger.request = false; // the auger's own stop delay keeps it running through the freefall
+          this.stopRoute(route); // the stop delays keep the motors running through the freefall
           step.state = 'cutoff';
         }
         break;
@@ -2307,12 +2548,9 @@ export class Mill {
       case 'cutoff': {
         if (scaleOk) step.actual = Math.max(0, scale!.weight - step.baselineWeight);
         else step.clean = false;
-        if (auger) auger.request = false;
-        if (!auger?.runCmd) {
-          if (auger) auger.owner = undefined;
-          step.stillMs = 0;
-          step.state = 'settling';
-        }
+        if (!this.stopAndRelease(route)) break; // settle only once nothing is still conveying onto the scale
+        step.stillMs = 0;
+        step.state = 'settling';
         break;
       }
 
@@ -2442,12 +2680,10 @@ export class Mill {
     return true;
   }
 
-  // Drop the run request of everything the batch owns; each motor stops after its own stop delay.
+  // Stops everything the batch owns, in order (see stopRoute). Gates hold until releaseEquipment: moving a route gate while
+  // a conveyor runs out would misroute what is still on it.
   private initiateEquipmentStop(ownerId: string) {
-    for (const eq of this.equipment.values()) {
-      // gates hold until releaseEquipment: moving one while a conveyor runs out would misroute what is still on it
-      if (eq.owner === ownerId && eq.equipmentType !== 'gate') eq.request = false;
-    }
+    this.stopRoute(Array.from(this.equipment.values()).filter(e => e.owner === ownerId));
   }
 
   private allOwnedEquipmentStopped(ownerId: string, except?: string): boolean {
@@ -2569,8 +2805,8 @@ export class Mill {
       && hm.status !== 'fault' && hm.status !== 'disabled';
   }
 
-  // Equipment between the mill and its destination bin, plus augers feeding the mill.
-  private refillPath(hm: EquipmentRuntime): { dest: string; sources: string[]; downstream: string[] } | null {
+  // Equipment between the mill and its destination bin, plus every way into the mill.
+  private refillPath(hm: EquipmentRuntime): { dest: string; feeds: string[][]; downstream: string[] } | null {
     const dest = hm.config.destination as string | undefined;
     if (!dest || !this.equipment.has(dest)) return null;
     const prev = new Map<string, string>([[hm.id, '']]);
@@ -2584,10 +2820,34 @@ export class Mill {
     if (!prev.has(dest)) return null;
     const downstream: string[] = [];
     for (let n = prev.get(dest)!; n && n !== hm.id; n = prev.get(n)!) downstream.unshift(n);
-    const sources = this.connections
-      .filter(c => c.to === hm.id && this.equipment.get(c.from)?.equipmentType === 'auger')
-      .map(c => c.from);
-    return { dest, sources, downstream };
+    return { dest, feeds: this.feedLines(hm.id), downstream };
+  }
+
+  private refillIds(hm: EquipmentRuntime, path: { feeds: string[][]; downstream: string[] }): string[] {
+    return [...path.downstream, hm.id, ...new Set(path.feeds.flat())];
+  }
+
+  // The bins the mill can discharge into: down through gates and conveyors, no further than the first bin.
+  private hammermillDestinations(id: string, seen = new Set<string>([id])): string[] {
+    return this.connections.filter(c => c.from === id).flatMap(c => {
+      if (seen.has(c.to)) return [];
+      seen.add(c.to);
+      const type = this.equipment.get(c.to)?.equipmentType;
+      if (type === 'bin' || type === 'finished_bin') return [c.to];
+      return type === 'auger' || type === 'gate' || type === 'micro_drag' ? this.hammermillDestinations(c.to, seen) : [];
+    });
+  }
+
+  private destinationLocked(hm: EquipmentRuntime) { return !!hm.enabled || this.refills.has(hm.id) || hm.runCmd; }
+
+  // The gates and augers above `id`, one list per way in, each in flow order from the source bin down.
+  private feedLines(id: string, seen = new Set<string>([id])): string[][] {
+    return this.connections.filter(c => c.to === id && !seen.has(c.from)).flatMap(c => {
+      const type = this.equipment.get(c.from)?.equipmentType;
+      if (type !== 'auger' && type !== 'gate') return [];
+      const above = this.feedLines(c.from, new Set([...seen, c.from]));
+      return above.length ? above.map(line => [...line, c.from]) : [[c.from]];
+    });
   }
 
   private updateRefills() {
@@ -2603,44 +2863,59 @@ export class Mill {
   private tryStartRefill(hm: EquipmentRuntime) {
     if (!this.hammermillReady(hm)) return;
     const path = this.refillPath(hm);
-    if (!path || path.sources.length === 0) return;
+    if (!path || path.feeds.length === 0) return;
+    // a way in with no auger is metered by its gate, which must be able to shut
+    if (path.feeds.some(f => f.every(id => { const e = this.equipment.get(id)!; return e.equipmentType !== 'auger' && !this.holdsBack(e); }))) return;
     if (this.levelState(path.dest) !== 'empty') return;
     if (this.faults.some(f => f.active && f.equipment === hm.id && f.code.startsWith('E-HM'))) return;
     // Don't refill and dose the same bin at once (spec 20, proposed exclusion).
     if (this.activeBatch?.dosingSteps.some(s => s.sourceBinId === path.dest && s.state !== 'complete')) return;
-    const ids = [...path.downstream, hm.id, ...path.sources];
+    const ids = this.refillIds(hm, path);
+    const taken = this.inUse(`REFILL-${hm.id}`, ids);
+    if (taken) { this.raiseFault(hm.id, 'CRITICAL', `${hm.name}: refill cannot start, ${taken}`, 'E-HM-04'); return; }
     for (const id of ids) {
       const eq = this.equipment.get(id);
-      if (!eq || eq.owner || eq.status === 'fault') return;
-      if (id !== hm.id && (eq.mode !== 'Auto' || eq.status === 'disabled')) return;
+      if (!eq || eq.status === 'fault') return;
+      if (id !== hm.id && eq.status === 'disabled') return;
     }
-    for (const id of ids) this.equipment.get(id)!.owner = `REFILL-${hm.id}`;
-    const hops = [...path.downstream, path.dest]; // each gate on the way takes the outlet that leads to the next hop
-    path.downstream.forEach((id, i) => { const g = this.equipment.get(id); if (g?.equipmentType === 'gate') g.gatePort = this.gatePortToward(g, hops[i + 1]) ?? 1; });
-    this.refills.set(hm.id, { state: 'STARTING', path: ids, dest: path.dest, startedAt: Date.now() });
+    const routes: [string[], string][] = [[[hm.id, ...path.downstream], path.dest], ...path.feeds.map((f): [string[], string] => [f, hm.id])];
+    if (routes.some(([r, end]) => this.manualIn(this.gatesAndMotors(r), end))) return;
+    for (const id of ids) this.equipment.get(id)!.owner ??= `REFILL-${hm.id}`;
+    this.refills.set(hm.id, { state: 'STARTING', path: ids, feeds: path.feeds, dest: path.dest, startedAt: Date.now() });
   }
 
   private advanceRefill(hm: EquipmentRuntime, r: Refill) {
     if (r.state === 'STOPPING') {
-      // requests are down; wait for every motor's stop delay to run out (gates just close)
-      if (r.path.every(id => { const e = this.equipment.get(id); return !e || e.equipmentType === 'gate' || !e.runCmd; })) {
-        this.releaseEquipment(`REFILL-${hm.id}`);
+      // stopping in order; once every motor's stop delay has run out the route is released
+      const mine = this.ownPath(r);
+      this.stopRoute(this.gatesAndMotors(mine));
+      if (mine.every(id => { const e = this.equipment.get(id); return !e || e.equipmentType === 'gate' || !e.runCmd || (e.id === hm.id && e.mode === 'Hand'); })) {
+        // what only this refill was running drops its request; the locks stay while the mill is enabled
+        for (const e of this.gatesAndMotors(mine)) { if (this.holdsBack(e)) this.shutGate(e); e.request = false; }
         this.refills.delete(hm.id);
         if (r.fault) this.raiseFault(hm.id, 'CRITICAL', r.fault.message, r.fault.code);
-        if (hm.mode === 'Off') this.pauseHammermill(hm);
+        this.syncMillLocks();
       }
       return;
     }
 
     const faulted = r.path.find(id => this.equipment.get(id)?.status === 'fault');
     if (faulted) return this.beginRefillStop(r, { code: 'E-HM-02', message: `${hm.name}: refill stopped, ${faulted} faulted` });
+    const moved = r.state === 'FILLING' ? this.offGateMoved(this.gatesAndMotors(r.path)) : undefined;
+    if (moved) return this.beginRefillStop(r, { code: 'E-HM-02', message: `${hm.name}: refill stopped, ${moved.id} is Off and out of position` });
     const maxMs = (Number(hm.config.maxFillMinutes) || 60) * 60000;
     if (Date.now() - r.startedAt > maxMs) return this.beginRefillStop(r, { code: 'E-HM-03', message: `${hm.name}: refill exceeded max fill time without reaching high level` });
     // Stop (no fault) on pause/disable, destination high, or unusable level switches.
     const dest = this.levelState(r.dest);
     if (!this.hammermillReady(hm) || (dest !== 'empty' && dest !== 'normal')) return this.beginRefillStop(r);
 
-    for (const id of r.path) { const e = this.equipment.get(id); if (e) e.request = true; }
+    // as for the mixer: every auger-fed gate moves before anything starts; then the mill and what follows it, then the ways in
+    const owner = `REFILL-${hm.id}`;
+    const line = this.gatesAndMotors([hm.id, ...r.path.slice(0, r.path.indexOf(hm.id))]);
+    const feeds = r.feeds.map(f => this.gatesAndMotors(f));
+    const steered = [this.steerRoute(owner, line, r.dest), ...feeds.map(f => this.steerRoute(owner, f, hm.id))].every(Boolean);
+    const lineReady = this.requestRoute(owner, line, r.dest, steered);
+    for (const f of feeds) this.requestRoute(owner, f, hm.id, lineReady);
     if (r.state === 'STARTING' && r.path.every(id => this.pathReady(id))) r.state = 'FILLING';
   }
 
@@ -2654,8 +2929,15 @@ export class Mill {
   private beginRefillStop(r: Refill, fault?: { code: string; message: string }) {
     r.state = 'STOPPING';
     r.fault = fault;
-    for (const id of r.path) { const e = this.equipment.get(id); if (e) e.request = false; }
+    this.stopRoute(this.gatesAndMotors(this.ownPath(r)));
   }
+
+  // The mill whose refill, other than `r` and not itself stopping, is using `id`.
+  private otherRefill(r: Refill, id: string): string | undefined {
+    return Array.from(this.refills).find(([, o]) => o !== r && o.state !== 'STOPPING' && o.path.includes(id))?.[0];
+  }
+  // What only this refill is using: all that is stopped when it stops.
+  private ownPath(r: Refill) { return r.path.filter(id => !this.otherRefill(r, id)); }
 
   // ── output computation ──
 
@@ -2680,6 +2962,7 @@ export class Mill {
       faultReason: eq.faultReason, warningReason: eq.warningReason, owner: eq.owner,
       config: eq.config, position: eq.position, gatePosition: eq.gatePosition,
       speed: eq.speed, refillState: this.refills.get(eq.id)?.state,
+      ...(eq.equipmentType === 'hammermill' ? { destinations: this.hammermillDestinations(eq.id), destinationLocked: this.destinationLocked(eq) } : {}),
       state: this.isMotor(eq) ? this.displayState(eq) : undefined,
       ...(eq.equipmentType === 'bin' || eq.equipmentType === 'finished_bin'
         ? { highCovered: this.sensorCovered(eq, this.levelSwitches(eq).hi), lowCovered: this.sensorCovered(eq, this.levelSwitches(eq).lo) } : {}),
@@ -2885,7 +3168,9 @@ export class Mill {
     }
     this.abortRefills();
     for (const eq of this.equipment.values()) {
-      if (eq.equipmentType === 'hammermill') this.pauseHammermill(eq);
+      if (eq.equipmentType !== 'hammermill') continue;
+      if (eq.mode === 'Hand') eq.mode = 'Off';
+      this.pauseHammermill(eq);
     }
     const b = this.activeBatch;
     if (b && !['COMPLETED', 'FAULTED', 'IDLE', 'PAUSED'].includes(b.state)) {
@@ -2919,7 +3204,9 @@ export class Mill {
   }
   private releaseEquipment(ownerId: string) {
     for (const eq of this.equipment.values()) {
-      if (eq.owner === ownerId) { eq.request = false; eq.owner = undefined; }
+      if (eq.owner !== ownerId) continue;
+      if (this.holdsBack(eq)) this.shutGate(eq);
+      eq.request = false; eq.owner = undefined;
     }
   }
 
@@ -3019,23 +3306,55 @@ export class Mill {
       })[0];
   }
 
+  // The device that meters a bin: the first auger below it (looking through gates), else whatever is directly below.
   private findAugerForBin(binId: string): string | undefined {
-    for (const conn of this.connections) {
-      if (conn.from === binId) return conn.to;
+    const first = this.connections.find(c => c.from === binId)?.to;
+    return first && (this.throughGates(first, 'auger') ?? first);
+  }
+
+  // `id` if it is of `type`, else the first one of that type below it with only gates in between.
+  private throughGates(id: string, type: string, seen = new Set<string>()): string | undefined {
+    const t = this.equipment.get(id)?.equipmentType;
+    if (t === type) return id;
+    if (t !== 'gate' || seen.has(id)) return undefined;
+    seen.add(id);
+    for (const c of this.connections) {
+      const hit = c.from === id ? this.throughGates(c.to, type, seen) : undefined;
+      if (hit) return hit;
     }
     return undefined;
   }
 
   private isMicroBin(binId: string): boolean {
-    return this.connections.some(c => c.from === binId && this.equipment.get(c.to)?.equipmentType === 'auger' && !!this.findMicroConveyor(c.to));
+    const feeder = this.findAugerForBin(binId);
+    return !!feeder && !!this.findMicroConveyor(feeder);
   }
 
-  // The micros conveyor an auger discharges onto (auger -> micro_drag), if any.
+  // The micros conveyor a feeder discharges onto (directly or through gates), if any.
   private findMicroConveyor(augerId: string): string | undefined {
     for (const c of this.connections) {
-      if (c.from === augerId && this.equipment.get(c.to)?.equipmentType === 'micro_drag') return c.to;
+      const hit = c.from === augerId ? this.throughGates(c.to, 'micro_drag') : undefined;
+      if (hit) return hit;
     }
     return undefined;
+  }
+
+  private gatesAndMotors(ids: string[]): EquipmentRuntime[] {
+    return ids.map(id => this.equipment.get(id)).filter((e): e is EquipmentRuntime => !!e && (e.equipmentType === 'gate' || this.isMotor(e)));
+  }
+  // Gates and motors from a step's bin to the scale it doses into, in flow order, through its metering device. The interlock
+  // holds a motor until the ones it feeds run, so the batch has to request them all together.
+  private feedRoute(step: DosingStep): EquipmentRuntime[] {
+    const meter = step.augerId ?? '';
+    const to = step.micro ? step.conveyorId : this.findEquipmentByType('mixer')?.id;
+    const above = flowPath(step.sourceBinId, meter, this.connections)?.slice(1) ?? [meter];
+    const below = (to && flowPath(meter, to, this.connections)?.slice(1, -1)) || [];
+    return this.gatesAndMotors([...above, ...below]);
+  }
+  // The micros conveyor and whatever lies between it and the mixer.
+  private unloadRoute(conv: EquipmentRuntime): EquipmentRuntime[] {
+    const to = this.findEquipmentByType('mixer')?.id;
+    return [conv, ...this.gatesAndMotors((to && flowPath(conv.id, to, this.connections)?.slice(1, -1)) || [])];
   }
 
   // Majors are the steps before the first micro (buildBatch puts them first); each track has its own cursor.
@@ -3070,8 +3389,6 @@ export class Mill {
     const cap = Number(conv?.config.capacityLbs ?? 0);
     if (!conv || !(cap > 0) || weight <= cap) return true;
     step.clean = false;
-    const auger = step.augerId ? this.equipment.get(step.augerId) : undefined;
-    if (auger) auger.request = false;
     this.raiseFault(conv.id, 'CRITICAL', `${conv.name}: micros scale over capacity (${round1(weight)} lb)`, 'E-BA-02');
     this.pauseActiveBatch();
     b.faultReason = `Micros scale over capacity (${round1(weight)} of ${cap} lb) - clear the belt, then Resume`;
@@ -3084,8 +3401,6 @@ export class Mill {
     const cap = Number(mixer?.config.capacity ?? 4000);
     if (!mixer || !(cap > 0) || weight <= cap) return true;
     step.clean = false;
-    const auger = step.augerId ? this.equipment.get(step.augerId) : undefined;
-    if (auger) auger.request = false;
     this.raiseFault(mixer.id, 'CRITICAL', `${mixer.name}: mixer scale over capacity (${round1(weight)} lb)`, 'E-BA-04');
     this.pauseActiveBatch();
     b.faultReason = `Mixer scale over capacity (${round1(weight)} of ${cap} lb) - empty the mixer, then Resume`;

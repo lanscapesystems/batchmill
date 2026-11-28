@@ -924,10 +924,10 @@ function SidebarTypeConfig({ type, cfg, editing, setCfg, inputStyle, scaleConfig
           for (const c of connections) {
             if (c.from === cur && !visited.has(c.to)) {
               const target = allEquipment.find(e => e.id === c.to);
-              if (target && (target.equipmentType === 'bin' || target.equipmentType === 'finished_bin')) {
-                hmDests.push({ id: target.id, name: target.name });
-              }
-              stack.push(c.to);
+              // same rule as the mill: down through gates and conveyors, no further than the first bin
+              if (target?.equipmentType === 'bin' || target?.equipmentType === 'finished_bin') {
+                if (!hmDests.some(d => d.id === target.id)) hmDests.push({ id: target.id, name: target.name });
+              } else if (target && ['auger', 'gate', 'micro_drag'].includes(target.equipmentType)) stack.push(c.to);
             }
           }
         }

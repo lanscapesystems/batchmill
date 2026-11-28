@@ -20,6 +20,8 @@ export interface BackendEquipment {
   position?: { x: number; y: number };
   speed?: number;
   refillState?: 'STARTING' | 'FILLING' | 'STOPPING';
+  destinations?: string[];     // hammermills: the bins the flow path reaches
+  destinationLocked?: boolean; // hammermills: not stopped, so the destination cannot change
   gatePosition?: string;
   state?: string; // PLC-style motor display state (off, auto_stopped, auto_running, hand_running, hand_stopped, bypass, alarm, fault, disabled)
   loadAmps?: number;
