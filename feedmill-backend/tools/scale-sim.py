@@ -6,11 +6,10 @@
 Creates a pseudo-terminal and symlinks it at --link. In the HMI scale config set
 Connection = Serial, Serial Port = /tmp/ttyScale (baud/parity are ignored by a pty).
 
-On a host running the installed backend, run it as the backend's user, `feedmill`. Only that user can then open the
-port and follow the /tmp link; run as yourself, the scale faults with "Permission denied". From this folder:
+On a host running the installed backend, run it with sudo from this folder. It switches itself to the backend's user,
+`feedmill`, so the backend can open the port; run without sudo, the scale faults with "Permission denied".
 
-  sudo rm -f /tmp/ttyScale        # a link left by another user cannot be replaced
-  install -m 644 scale-sim.py /tmp/scale-sim.py && sudo -u feedmill python3 /tmp/scale-sim.py
+  sudo python3 scale-sim.py
 
 Type commands in this terminal:
   <number> | set <n>   set weight          +<n> / -<n>   add / subtract
@@ -18,7 +17,7 @@ Type commands in this terminal:
   pause / resume       stop / restart output (exercises the freshness timeout)
   garbage              send one junk line      help      quit
 """
-import argparse, os, pty, random, select, sys, time
+import argparse, os, pty, pwd, random, select, sys, time
 
 EOL = {'crlf': '\r\n', 'lf': '\n', 'cr': '\r'}
 
@@ -32,16 +31,21 @@ def main():
     a.add_argument('--weight', type=float, default=0.0)
     args = a.parse_args()
 
+    if os.geteuid() == 0:  # sudo: clear a stale link, then become the backend's user, who must own the port
+        if os.path.islink(args.link): os.remove(args.link)
+        user = pwd.getpwnam('feedmill')
+        os.setgroups([]); os.setgid(user.pw_gid); os.setuid(user.pw_uid)
+
     master, slave = pty.openpty()  # keep `slave` open ourselves so writes never EIO when the backend disconnects
     os.set_blocking(master, False)
     if os.path.lexists(args.link):
         try: os.remove(args.link)
         except PermissionError:  # /tmp lets only the owner remove it
             sys.exit(f'{args.link} was left by another user\'s simulator. Stop it if it is still running '
-                     f'(pgrep -af scale-sim), then: sudo rm -f {args.link}')
+                     f'(pgrep -af scale-sim), then run this with sudo')
     os.symlink(os.ttyname(slave), args.link)
     print(f'serial scale on {args.link} -> {os.ttyname(slave)}   ("help" for commands)')
-    print('"Permission denied" in the HMI? Run this as the backend\'s user: sudo -u feedmill (see "help")')
+    print('"Permission denied" in the HMI? Run this with sudo (see "help")')
 
     weight, noise, paused = args.weight, 0.0, False
     next_tx = 0.0
