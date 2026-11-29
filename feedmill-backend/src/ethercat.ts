@@ -307,7 +307,7 @@ export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRa
   const coupler = slaves.find(s => s.position === 0);
   if (!coupler) {
     warnings.push('No EtherCAT slaves detected on the bus');
-    return { cards: om.cards.map(c => ({ ...c, status: 'missing' as const })), warnings };
+    return { cards: om.cards.map(c => ({ ...c, actual: undefined, status: 'missing' as const })), warnings };
   }
   const expectedCoupler = om.eccModel.replace('NX-', '');
   if (!coupler.name.toUpperCase().includes(expectedCoupler)) {
@@ -340,7 +340,7 @@ export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRa
     if (alloc.status === 'missing') {
       warnings.push(`${card.model} in slot ${card.slot}: coupler doesn't expose enough PDO entries for it — missing module, or an earlier-slot card is claiming entries that belong to it`);
     }
-    return { ...card, actual: coupler.name, status: alloc.status, pdoEntries: alloc.pdoEntries };
+    return { ...card, status: alloc.status, pdoEntries: alloc.pdoEntries };
   });
 
   // PDO-count allocation (above) can accept the wrong card if it's the same
@@ -348,10 +348,15 @@ export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRa
   // Cross-check against 0xF050 for every model we have a confirmed ident
   // for; a mismatch overrides an otherwise-"ok" allocation.
   const identifiedCards: IoRackCard[] = [];
-  const identify = async (card: (typeof cards)[number]) => {
+  const identify = async (unread: (typeof cards)[number]) => {
+    const actualIdent = await getSlotModuleIdent(unread.slot);
+    // what the bus reports in this slot: the model where the ident is known, else the raw ident; blank if empty or unreadable
+    const actual = actualIdent
+      ? Object.keys(NX_CARD_IDENTS).find(m => NX_CARD_IDENTS[m] === actualIdent) ?? NX_IDENT_HINTS[actualIdent] ?? `0x${actualIdent.toString(16).padStart(8, '0')}`
+      : undefined;
+    const card = { ...unread, actual };
     if (card.status !== 'ok') return card;
     const expectedIdent = NX_CARD_IDENTS[card.model];
-    const actualIdent = await getSlotModuleIdent(card.slot);
     if (expectedIdent === undefined) {
       // no confirmed ident for this model — can't verify beyond PDO-count allocation, but surface what the bus reports so it can be added
       const likely = actualIdent === null ? undefined : NX_IDENT_HINTS[actualIdent];

@@ -89,6 +89,7 @@ const rackOm: any = { couplerType: 'NX-ECC', eccModel: 'NX-ECC203', cards: [card
 (async () => {
   const read = await verifyEthercatRack(rackOm);
   assert.equal(pdoReads, 1); assert.ok(read.cards.every(c => c.status === 'ok'));
+  assert.equal(read.cards.map(c => c.actual).join(), 'NX-OD5256,NX-ID5442', 'actual is the module in the slot, not the coupler');
   assert.equal((await discoverRack()).cards.map(c => c.model).join(), 'NX-OD5256,NX-ID5442', 'only the installed units, no phantom cards');
   for (const lose of [() => { partial = true; }, () => { empty = true; }]) {
     lose();
