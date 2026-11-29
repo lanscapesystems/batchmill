@@ -92,7 +92,7 @@ export interface SharedVfd {
 }
 
 // Out-of-tolerance step waiting for the operator (Ignore / Update freefall / Abort).
-export interface DosingError { stepIndex: number; ingredientName: string; message: string; actual: number; target: number }
+export interface DosingError { stepIndex: number; ingredientName: string; message: string; actual: number; target: number; noFlow?: boolean }
 
 export interface ToleranceHold {
   stepIndex: number;

@@ -146,10 +146,12 @@ finished();
 // ── watchdogs ──
 // no flow: the auger runs but the weight never rises
 reset(); queue(); run(); rate = 0; coast = 0; scan(3); // released and feeding
-assert.ok(until(() => !!m.activeBatch?.dosingError, 400)); assert.ok(until(() => m.activeBatch.state === 'PAUSED')); assert.match(m.activeBatch.dosingError.message, /No flow from B1/, 'pauses with the error for the popup');
-assert.equal(cmd('ResumeBatch').accepted, true); assert.equal(m.activeBatch.dosingError, undefined, 'resume retries the step'); assert.ok(until(() => !!m.activeBatch?.dosingError, 400)); assert.ok(until(() => m.activeBatch.state === 'PAUSED'));
-rate = 20; feed(); assert.equal(cmd('AcceptDosing').accepted, true); assert.equal(m.activeBatch.dosingIndex, 1, 'accept takes the step as dosed and carries on'); assert.equal(m.activeBatch.dosingSteps[0].state, 'complete'); assert.equal(cmd('AcceptDosing').accepted, false);
-assert.ok(m.faults.some((f: any) => f.active && f.code === 'E-BA-01' && /No flow from B1/.test(f.message)));
+assert.ok(until(() => !!m.activeBatch?.dosingError, 400)); assert.ok(until(() => m.activeBatch.state === 'PAUSED')); assert.match(m.activeBatch.dosingError.message, /No flow from B1 Corn/); assert.equal(m.activeBatch.dosingError.noFlow, true, 'Skip Ingredient button, no popup');
+const flowFault = () => m.faults.filter((f: any) => f.active && f.code === 'E-BA-01').map((f: any) => f.message);
+assert.equal(flowFault().length, 1); assert.match(flowFault()[0], /No flow from B1 Corn/);
+assert.equal(cmd('ResumeBatch').accepted, true); assert.equal(m.activeBatch.dosingError, undefined, 'resume retries the step'); assert.deepEqual(flowFault(), [], 'resume clears the fault'); assert.ok(until(() => !!m.activeBatch?.dosingError, 400)); assert.ok(until(() => m.activeBatch.state === 'PAUSED')); assert.equal(flowFault().length, 1, 'raised again');
+rate = 20; feed(); assert.equal(cmd('AcceptDosing').accepted, true); assert.equal(m.activeBatch.dosingIndex, 1, 'skip takes the step as dosed and carries on'); assert.equal(m.activeBatch.dosingSteps[0].state, 'complete'); assert.equal(cmd('AcceptDosing').accepted, false);
+assert.deepEqual(flowFault(), [], 'skip clears the fault');
 // scale lost mid-feed: feeder stops, batch pauses, resume needs the scale back
 reset(); queue(); run(); assert.ok(until(() => m.activeBatch?.dosingSteps[0].state === 'feeding'));
 scaleValid = false; assert.ok(until(() => ['PAUSING', 'PAUSED'].includes(m.activeBatch.state), 5)); assert.match(m.activeBatch.faultReason, /scale invalid/);

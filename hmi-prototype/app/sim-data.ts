@@ -77,8 +77,8 @@ export interface ToleranceHold {
   stepIndex: number; ingredientName: string; desired: number; actual: number; difference: number; currentFreefall: number; newFreefall: number;
 }
 
-// A dosing step that failed (no flow ...): the batch is paused; Resume retries, Accept carries on, Abort gives up.
-export interface DosingError { stepIndex: number; ingredientName: string; message: string; actual: number; target: number }
+// A dosing step that failed (no flow ...): the batch is paused; Resume retries, Accept (Skip Ingredient on no flow) carries on, Abort gives up.
+export interface DosingError { stepIndex: number; ingredientName: string; message: string; actual: number; target: number; noFlow?: boolean }
 
 export interface Fault {
   id: string;

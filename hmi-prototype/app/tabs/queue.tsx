@@ -280,7 +280,7 @@ export function QueueTab() {
                         style={{ ...btnBase, background: 'var(--green)', color: '#000' }}>Resume</button>
                       {activeBatchEntry.state === 'PAUSED' && dosingError && (
                         <button onClick={() => backend.sendCommand('AcceptDosing')}
-                          style={{ ...btnBase, background: 'var(--accent)', color: '#000' }}>Accept and Continue</button>
+                          style={{ ...btnBase, background: 'var(--accent)', color: '#000' }}>{dosingError.noFlow ? 'Skip Ingredient' : 'Accept and Continue'}</button>
                       )}
                       {canAbort && (
                         <button onClick={() => setAbortMenu(true)}
@@ -475,7 +475,7 @@ export function QueueTab() {
       )}
 
       {/* Dosing problem: the batch is paused with the error; accept it and carry on, or close this and Resume / Abort */}
-      {dosingError && activeBatchEntry?.state === 'PAUSED' && dosingKey !== dosingDismissed && (
+      {dosingError && !dosingError.noFlow && activeBatchEntry?.state === 'PAUSED' && dosingKey !== dosingDismissed && (
         <ModalOverlay onClose={() => setDosingDismissed(dosingKey)}>
           <div style={{ fontWeight: 600, fontSize: '13px', marginBottom: '8px', color: 'var(--fg-bright)' }}>Dosing problem: {dosingError.ingredientName}</div>
           <div style={{ fontSize: '12px', color: 'var(--orange)', marginBottom: '8px' }}>{dosingError.message}</div>

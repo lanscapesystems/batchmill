@@ -388,6 +388,7 @@ export class Mill {
           step.stillMs = 0; // the scale was not watched while paused: settle again
         }
         b.dischargeStartTime = this.clockMs; b.emptySinceMs = undefined;
+        if (b.dosingError?.noFlow) this.clearFault('E-BA-01');
         b.faultReason = undefined; b.dosingError = undefined;
         b.state = b.previousState ?? 'DOSING';
         persistBatch(b);
@@ -435,6 +436,7 @@ export class Mill {
         step.clean = false; // an accepted problem never calibrates freefall
         step.state = 'complete';
         if (step.micro) b.microIndex = b.dosingError.stepIndex + 1; else b.dosingIndex = b.dosingError.stepIndex + 1;
+        if (b.dosingError.noFlow) this.clearFault('E-BA-01');
         b.dosingError = undefined; b.faultReason = undefined; b.tolHold = undefined;
         b.state = 'DOSING';
         persistBatch(b);
@@ -2529,7 +2531,7 @@ export class Mill {
               if (step.progressMs >= NO_PROGRESS_WINDOW_MS) {
                 const minLbs = Number(binEq?.config.noProgressMinLbs ?? 2);
                 if (step.actual - (step.progressRef ?? 0) < minLbs) {
-                  this.dosingProblem(b, step, `No flow from ${step.sourceBinId}`, idx);
+                  this.dosingProblem(b, step, `No flow from ${step.sourceBinId} ${step.ingredientName}`, idx, true);
                   return;
                 }
                 step.progressRef = step.actual; step.progressMs = 0;
@@ -3194,11 +3196,12 @@ export class Mill {
     }
   }
 
-  // A dosing problem pauses the batch (the feeders stop) and raises a popup on the HMI: Resume tries the step again,
-  // Accept takes what was dosed and carries on, Abort gives the batch up.
-  private dosingProblem(b: BatchRuntime, step: DosingStep, message: string, idx: number) {
+  // A dosing problem raises a fault and pauses the batch (the feeders stop): Resume tries the step again, Accept takes
+  // what was dosed and carries on, Abort gives the batch up. The HMI pops up a dialog, except on no flow (Skip Ingredient button only).
+  private dosingProblem(b: BatchRuntime, step: DosingStep, message: string, idx: number, noFlow = false) {
+    if (noFlow) this.clearFault('E-BA-01'); // an older dosing fault still active would swallow this one
     this.raiseFault('BATCH', 'CRITICAL', `Batch ${b.id}: ${message}`, 'E-BA-01');
-    b.dosingError = { stepIndex: idx, ingredientName: step.ingredientName, message, actual: step.actual, target: step.target };
+    b.dosingError = { stepIndex: idx, ingredientName: step.ingredientName, message, actual: step.actual, target: step.target, noFlow };
     this.pauseActiveBatch();
     b.faultReason = message;
   }
