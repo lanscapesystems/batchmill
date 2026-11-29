@@ -175,6 +175,7 @@ interface BackendState {
   commissioningMode: boolean;
   horn: { on: boolean; silenced: boolean };
   queueControl: { held: boolean; waiting?: string };
+  scanStats: { avgMs: number; maxMs: number }; // control scan times; zeros until the mill reports them
   sendCommand: (action: string, targetId?: string, parameters?: Record<string, unknown>) => Promise<CommandResult>;
 }
 
@@ -202,6 +203,7 @@ const EMPTY_DATA: SnapshotData = {
   commissioningMode: false,
   horn: { on: false, silenced: false },
   queueControl: { held: true },
+  scanStats: { avgMs: 0, maxMs: 0 },
 };
 
 function parseSnapshot(d: Record<string, any>): SnapshotData { // eslint-disable-line @typescript-eslint/no-explicit-any
@@ -226,6 +228,7 @@ function parseSnapshot(d: Record<string, any>): SnapshotData { // eslint-disable
     commissioningMode: d.commissioningMode ?? false,
     horn: d.horn ?? { on: false, silenced: false },
     queueControl: d.queueControl ?? { held: true },
+    scanStats: d.scanStats ?? EMPTY_DATA.scanStats,
   };
 }
 

@@ -65,7 +65,10 @@ function PageInner() {
         )}
         {activeBatch && backend?.connected && (
           <button
-            onClick={() => backend.sendCommand(isPaused ? 'ResumeBatch' : 'PauseBatch')}
+            onClick={async () => {
+              const r = await backend.sendCommand(isPaused ? 'ResumeBatch' : 'PauseBatch');
+              if (!r.accepted && r.data !== undefined) setTab('Queue'); // a question about the scale: Resume on the Queue tab asks it
+            }}
             className="px-4 py-1.5 text-xs font-medium uppercase tracking-wide"
             style={{
               background: isPaused ? 'var(--green)' : 'var(--orange)',

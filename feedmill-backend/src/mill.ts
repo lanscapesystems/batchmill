@@ -15,8 +15,9 @@ import { scaleLines, freefallAdjust, toleranceFor, feedsOnlyHammermill, flowPath
 import { SCALE_DECODERS, plcConfigError } from './scaleFormats.js';
 import { readIoState, writeIoCommand, rawToPct, fullScaleFor, NX_ANALOG_DISCONNECT_RAW } from './ioDaemon.js';
 import { loadConfig, saveConfig, type MillConfig } from './config.js';
+import { scanTimes } from './scanTimes.js';
 import {
-  openDb, closeDb, persistBatch, clearActiveBatch, loadActiveBatch, loadBatchesJson,
+  openDb, closeDb, holdWrites, writeHeld, persistBatch, clearActiveBatch, loadActiveBatch, loadBatchesJson,
   archiveBatch, postInventoryEvent, persistFault, loadFaults,
   peekBatchNumber, claimBatchNumber, batchInHistory, lastFaultNumber, ingredientIdsOnRecord,
 } from './db.js';
@@ -129,9 +130,11 @@ export class Mill {
   omronConfig: OmronConfig = { couplerType: 'none', ipAddress: '', nodeAddress: 1, eccModel: 'NX-ECC203', cycleTimeUs: 5000, ringTopology: false, cards: [], rackVerified: false, warnings: [] };
   globalConfig: Record<string, string | number> = { motorStarterFaultDelay: 0.5, siteName: 'FEED MILL CONTROLLER' };
   private faultSeq = 300;
-  private batchPersistCounter = 0;
   private dtMs = SCAN_MS; // real time since the previous scan
   private lastScanAt = performance.now();
+  private scanStats = scanTimes();
+  private scanning = false;
+  private configDirty = false;
   private persistMs = 0;
   private aiDisconnected = new Set<string>();
   private loadMon = new Map<string, LoadMon>();
@@ -198,6 +201,10 @@ export class Mill {
       }
       if (b.state !== 'IDLE') {
         if (!['PAUSED', 'ABORTED_HOLD'].includes(b.state)) {
+          // the saved amount of a feed in progress dates from its last step change: Resume / Abort read it back from the scale
+          if ((b.state === 'PAUSING' ? b.previousState : b.state) === 'DOSING' && !b.unloading) {
+            for (const s of b.dosingSteps) if (['feeding', 'cutoff', 'settling'].includes(s.state)) s.recount = true;
+          }
           if (b.state !== 'PAUSING') b.previousState = b.state; // PAUSING already saved where to resume
           b.state = 'PAUSED';
           b.faultReason = 'Recovered after power loss';
@@ -264,7 +271,8 @@ export class Mill {
   }
 
   private persistConfig(): void {
-    saveConfig(this.snapshotConfig());
+    if (this.scanning) this.configDirty = true;
+    else saveConfig(this.snapshotConfig());
   }
 
   // ── external sensor input (scaleReader.ts calls this on every new reading) ──
@@ -369,6 +377,12 @@ export class Mill {
         const b = this.activeBatch;
         if (b.state !== 'PAUSED') return reject('Batch not paused');
         if (!this.estopOk()) return reject('E-stop active'); if (this.outputForcesActive()) return reject('Clear the forced outputs first');
+        // a feed cut off by a restart: the scale says how much went in, and the operator confirms it
+        const lost = b.unloading ? [] : b.dosingSteps.filter(s => s.recount);
+        const read = lost.map(step => ({ step, ...this.readBack(step) }));
+        const unusable = read.find(r => r.problem || !this.stepScale(r.step)!.stable);
+        if (unusable) return reject(unusable.problem ? `${unusable.problem} - fix the scale or Abort the batch` : `${unusable.step.micro ? 'Micros' : 'Mixer'} scale not stable`);
+        if (read.length && cmd.parameters?.recount !== true) return { ...reject('Recount'), data: { recount: this.recountQuestion(read) } };
         // the scale must still agree with the saved progress of the step in progress: ask the operator if it does not
         const active = b.unloading ? [] : this.activeStepIdx(b).map(i => b.dosingSteps[i]); // both tracks resume together
         const checks = active.map(step => ({ step, mm: this.resumeMismatch(b, step) }));
@@ -383,6 +397,7 @@ export class Mill {
             c.step.clean = false;
           }
         }
+        for (const r of read) this.applyReadBack(r.step, r.dosed);
         for (const step of active) {
           if (step.state === 'feeding') { step.augerRunMs = 0; step.progressMs = 0; step.progressRef = step.actual; } // no-flow delay starts again
           step.stillMs = 0; // the scale was not watched while paused: settle again
@@ -404,20 +419,27 @@ export class Mill {
         const mode = cmd.parameters?.mode;
         if (mode !== 'mixUnload' && mode !== 'unload' && mode !== 'cancel') return reject('Choose Mix + Unload, Unload or Cancel');
         if (mode === 'cancel' && cmd.parameters?.acknowledged !== true) return reject('Cancel must be acknowledged');
-        const dosed = b.dosingSteps.some(st => st.actual > 0);
-        if (mode === 'cancel' || !dosed) { // nothing is discharged: the batch closes and what is in the mixer stays there
+        const read = b.dosingSteps.filter(s => s.recount).map(step => ({ step, ...this.readBack(step) }));
+        // an amount the scale cannot give stays as saved, and that material is taken to be there
+        const amount = (s: DosingStep) => { const r = read.find(x => x.step === s); return !r ? s.actual : r.problem ? Math.max(s.actual, s.target) : r.dosed; };
+        const willDischarge = mode !== 'cancel' && b.dosingSteps.some(s => amount(s) > 0);
+        if (willDischarge) {
+          if (!this.estopOk()) return reject('E-stop active'); if (this.outputForcesActive()) return reject('Clear the forced outputs first');
+        }
+        if (read.length && cmd.parameters?.recount !== true) return { ...reject('Recount'), data: { recount: this.recountQuestion(read) } };
+        const onBelt = this.hasMicros(b) && !b.microDelivered && b.dosingSteps.some(s => s.micro && amount(s) > 0);
+        for (const r of read) this.applyReadBack(r.step, r.problem ? r.step.actual : r.dosed);
+        if (!willDischarge) { // nothing is discharged: the batch closes and what is in the mixer stays there
           this.postConsumption(b);
           this.closeBatch(b, 'ABORTED');
           return ok();
         }
-        if (!this.estopOk()) return reject('E-stop active'); if (this.outputForcesActive()) return reject('Clear the forced outputs first');
         this.postConsumption(b);
         b.unloading = true;
         b.faultReason = undefined;
         b.previousState = undefined;
         b.tolHold = undefined; b.dosingError = undefined;
         // micros dosed onto the belt are still there: run the belt into the mixer first, then continue as chosen
-        const onBelt = this.hasMicros(b) && !b.microDelivered && b.dosingSteps.some(s => s.micro && s.actual > 0);
         if (onBelt) { b.abortMode = mode; b.microUnloading = false; b.microEmptied = false; b.microUnloadRunMs = 0; b.state = 'DOSING'; }
         else b.state = mode === 'mixUnload' ? 'MIXING' : 'ROUTE_PRECHECK';
         persistBatch(b);
@@ -431,7 +453,9 @@ export class Mill {
         if (!this.estopOk()) return reject('E-stop active'); if (this.outputForcesActive()) return reject('Clear the forced outputs first');
         const step = b.dosingSteps[b.dosingError.stepIndex];
         const scale = this.stepScale(step);
+        if (step.recount && !scale?.valid) return reject(`${step.micro ? 'Micros' : 'Mixer'} scale invalid`);
         if (scale?.valid) step.actual = Math.max(0, scale.weight - step.baselineWeight);
+        delete step.recount;
         step.deviation = round1(step.actual - step.target);
         step.clean = false; // an accepted problem never calibrates freefall
         step.state = 'complete';
@@ -1192,7 +1216,21 @@ export class Mill {
 
   // ── main control cycle ──
 
+  // Disk writes wait until the outputs are written, so a slow disk never delays a stop command.
   private scan() {
+    const started = performance.now();
+    this.scanning = true;
+    holdWrites();
+    try { this.runScan(); } finally {
+      this.scanning = false;
+      writeHeld();
+      if (this.configDirty) { this.configDirty = false; this.persistConfig(); }
+      const ended = performance.now();
+      this.scanStats.add(ended - started, ended); // the whole scan, disk writes included
+    }
+  }
+
+  private runScan() {
     const now = performance.now();
     this.dtMs = FIXED_DT_MS || Math.min(MAX_DT_MS, Math.max(0, now - this.lastScanAt));
     this.lastScanAt = now;
@@ -2464,6 +2502,7 @@ export class Mill {
     // Real weight only: no scale reading means nothing is dosed (there is no simulated mode).
     const scale = this.stepScale(step);
     const scaleOk = !!scale && scale.valid;
+    if (scaleOk) delete step.recount; // running again: every stage of a feed takes its amount from the scale
     const label = step.micro ? 'micros' : 'mixer';
     const waitScale = (needStable: boolean): boolean => {
       if (!scaleOk) { b.faultReason = `Waiting: ${label} scale invalid`; return true; }
@@ -2592,16 +2631,8 @@ export class Mill {
         break;
     }
 
-    if (step.state !== prevStepState) {
-      persistBatch(b);
-      this.batchPersistCounter = 0;
-    } else if (step.state === 'feeding') {
-      this.batchPersistCounter++;
-      if (this.batchPersistCounter >= 10) { // once a second while feeding: a power cut loses at most that
-        persistBatch(b);
-        this.batchPersistCounter = 0;
-      }
-    }
+    // saved at step changes only: after a restart the amount of a feed in progress is read back from the scale
+    if (step.state !== prevStepState) persistBatch(b);
   }
 
   // PLC freefall calibration: move the bin's freefall by (error x strength %). Auto mode is capped by the bin's max adjust per
@@ -2647,12 +2678,34 @@ export class Mill {
 
   // What the saved progress of the step in progress says the scale should read, vs. what it reads now (checked on Resume).
   private resumeMismatch(b: BatchRuntime, step: DosingStep): 'invalid' | { saved: number; current: number; ingredientName: string } | null {
-    if ((b.previousState ?? 'DOSING') !== 'DOSING' || !step || !['feeding', 'cutoff', 'settling', 'hold'].includes(step.state)) return null;
+    if ((b.previousState ?? 'DOSING') !== 'DOSING' || !step || step.recount || !['feeding', 'cutoff', 'settling', 'hold'].includes(step.state)) return null;
     const scale = this.stepScale(step);
     if (!scale || !scale.valid) return 'invalid';
     const saved = step.baselineWeight + step.actual;
     if (Math.abs(scale.weight - saved) <= Number(this.globalConfig.resumeMismatchLbs ?? 10)) return null;
     return { saved: round1(saved), current: round1(scale.weight), ingredientName: step.ingredientName };
+  }
+
+  // The amount of a feed cut off by a restart is what the scale holds above its starting weight.
+  private readBack(step: DosingStep): { dosed: number; problem?: string } {
+    const name = step.micro ? 'Micros' : 'Mixer';
+    const scale = this.stepScale(step);
+    if (!scale || !scale.valid) return { dosed: 0, problem: `${name} scale invalid` };
+    const dosed = scale.weight - step.baselineWeight;
+    const slack = Number(this.globalConfig.resumeMismatchLbs ?? 10);
+    if (dosed < -slack) return { dosed: 0, problem: `${name} scale reads ${round1(-dosed)} lb below the start of the ${step.ingredientName} feed` };
+    if (dosed > step.target + slack) return { dosed: 0, problem: `${name} scale shows ${round1(dosed)} lb of ${step.ingredientName}, well over its ${round1(step.target)} lb target` };
+    return { dosed: Math.max(0, dosed) };
+  }
+
+  private recountQuestion(read: { step: DosingStep; dosed: number; problem?: string }[]) {
+    return read.map(r => ({ ingredientName: r.step.ingredientName, target: round1(r.step.target), dosed: r.problem ? null : round1(r.dosed), problem: r.problem }));
+  }
+
+  private applyReadBack(step: DosingStep, dosed: number) {
+    step.actual = dosed;
+    step.clean = false; // an interrupted feed never calibrates freefall
+    delete step.recount;
   }
 
   private setAugerSpeed(auger: EquipmentRuntime | undefined, pct: number) {
@@ -3010,6 +3063,7 @@ export class Mill {
 
     return {
       revision: this.revision,
+      scanStats: this.scanStats.get(),
       timestamp: new Date().toISOString(),
       equipment: eqList,
       // only what is live goes to the screens (finished batches and cleared faults are read from the history on request)

@@ -17,6 +17,16 @@ export function openDb(): void {
   pruneFaults();
 }
 
+// While a control scan runs, its writes are held and then made in one transaction (one disk flush) after the outputs are out.
+let held: (() => void)[] | null = null;
+const write = (fn: () => void) => { if (held) held.push(fn); else fn(); };
+export function holdWrites(): void { held = []; }
+export function writeHeld(): void {
+  const writes = held;
+  held = null;
+  if (writes?.length) db.transaction(() => writes.forEach(w => w()))();
+}
+
 export function closeDb(): void {
   db?.close();
 }
@@ -122,11 +132,11 @@ export function batchInHistory(id: string): boolean {
 // ── batch persistence: the whole batch as JSON, queued and active alike (queued batches survive a restart) ──
 
 export function persistBatchJson(b: BatchRuntime): void {
-  db.prepare('INSERT OR REPLACE INTO batch_json (id, json, updated_at) VALUES (?,?,?)').run(b.id, JSON.stringify(b), new Date().toISOString());
+  write(() => db.prepare('INSERT OR REPLACE INTO batch_json (id, json, updated_at) VALUES (?,?,?)').run(b.id, JSON.stringify(b), new Date().toISOString()));
 }
 
 export function removeBatchJson(id: string): void {
-  db.prepare('DELETE FROM batch_json WHERE id = ?').run(id);
+  write(() => db.prepare('DELETE FROM batch_json WHERE id = ?').run(id));
 }
 
 export function loadBatchesJson(): BatchRuntime[] {
@@ -143,7 +153,7 @@ export function persistBatch(b: BatchRuntime): void {
 }
 
 export function clearActiveBatch(id: string): void {
-  deleteBatch().run(id);
+  write(() => deleteBatch().run(id));
   removeBatchJson(id);
 }
 
@@ -178,11 +188,13 @@ const insertHistory = () => db.prepare(`
 `);
 
 export function archiveBatch(b: BatchRuntime): void {
-  const { changes } = insertHistory().run(
-    b.id, b.recipeId, b.recipeName, b.targetMass, b.destination, b.state,
-    b.startedAt, b.completedAt ?? null, JSON.stringify(b.dosingSteps), b.mixTimeTotalMs,
-  );
-  if (!changes) console.error(`Batch ${b.id} is already in the history: this record was NOT saved`);
+  write(() => {
+    const { changes } = insertHistory().run(
+      b.id, b.recipeId, b.recipeName, b.targetMass, b.destination, b.state,
+      b.startedAt, b.completedAt ?? null, JSON.stringify(b.dosingSteps), b.mixTimeTotalMs,
+    );
+    if (!changes) console.error(`Batch ${b.id} is already in the history: this record was NOT saved`);
+  });
 }
 
 // ── inventory events ──
@@ -198,10 +210,8 @@ export function postInventoryEvent(
   binId: string, ingredientId: string | null,
   quantity: number, unit: string, batchId: string | null,
 ): void {
-  insertInventory().run(
-    idempotencyKey, eventType, binId, ingredientId, quantity, unit,
-    batchId, new Date().toISOString(),
-  );
+  const at = new Date().toISOString();
+  write(() => insertInventory().run(idempotencyKey, eventType, binId, ingredientId, quantity, unit, batchId, at));
 }
 
 // An ID with history must not be given to a new ingredient.
@@ -245,10 +255,7 @@ export function loadFaults(limit = 500): Fault[] {
 }
 
 export function persistFault(f: Fault): void {
-  upsertFault().run(
-    f.id, f.severity, f.equipment, f.message, f.code,
-    f.raisedAt, f.clearedAt,
-  );
+  write(() => upsertFault().run(f.id, f.severity, f.equipment, f.message, f.code, f.raisedAt, f.clearedAt));
 }
 
 export function lastFaultNumber(): number {

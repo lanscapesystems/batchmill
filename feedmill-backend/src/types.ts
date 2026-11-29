@@ -73,6 +73,7 @@ export interface DosingStep {
   deviation?: number;    // actual - target once settled
   ffOld?: number;        // freefall before / after the calibration of this step (set when one was applied)
   ffNew?: number;
+  recount?: boolean;     // the mill restarted during this feed: actual is out of date until read back from the scale
   micro?: boolean;       // dosed from the recipe's micro list: weighed on the micros conveyor's scale, unloaded into the mixer after all dosing
   conveyorId?: string;   // micro steps: the micro_drag its auger feeds
 }
@@ -216,6 +217,7 @@ export type LevelSwitchState = 'empty' | 'normal' | 'full' | 'fault';
 
 export interface StateSnapshot {
   revision: number;
+  scanStats: { avgMs: number; maxMs: number }; // how long a control scan takes: average over the last minute, longest since startup
   timestamp: string;
   equipment: {
     id: string;

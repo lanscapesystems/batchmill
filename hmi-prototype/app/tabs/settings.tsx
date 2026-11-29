@@ -1826,6 +1826,19 @@ function GlobalSection() {
           </div>
         ))}
 
+        <div className="flex flex-col gap-3" style={{ borderTop: '1px solid var(--border)', paddingTop: '8px' }}>
+          <div style={{ color: 'var(--fg-bright)', fontSize: '12px', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.03em' }}>Control Scan Time (a scan starts every 20 ms)</div>
+          {([['avgMs', 'Average, Last Minute'], ['maxMs', 'Longest Since Startup']] as const).map(([key, label]) => {
+            const ms = backend?.connected ? backend.scanStats[key] : 0;
+            return (
+              <div key={key} className="flex items-center gap-2">
+                <span style={{ color: 'var(--fg-dim)', width: '200px', flexShrink: 0 }}>{label}</span>
+                <span style={{ color: ms ? 'var(--fg-bright)' : 'var(--fg-dim)' }}>{ms ? `${ms.toFixed(2)} ms` : '—'}</span>
+              </div>
+            );
+          })}
+        </div>
+
         <div style={{ borderTop: '1px solid var(--border)', paddingTop: '8px' }}>
           <div className="mb-2" style={{ color: 'var(--fg-bright)', fontSize: '12px', fontWeight: 600, textTransform: 'uppercase', letterSpacing: '0.03em' }}>Status Colors</div>
           <div className="grid gap-x-6 gap-y-2" style={{ gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>

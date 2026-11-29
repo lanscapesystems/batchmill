@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect } from 'react';
+import { useState, useEffect, type SelectHTMLAttributes } from 'react';
 import { type QueueEntry, type Recipe, type Bin, type ToleranceHold, type DosingError } from '../sim-data';
 import { useBackend, type BackendBatch } from '../backend';
 import { useMillStore, type FlowConnection } from '../store';
@@ -27,6 +27,27 @@ const EDITABLE_STATES = new Set(['IDLE']); // queued, not yet released
 const stateLabel = (s: string) => (s === 'IDLE' ? 'QUEUED' : s.replace(/_/g, ' '));
 
 const btnBase = { padding: '6px 14px', borderRadius: '3px', border: 'none', cursor: 'pointer', fontSize: '12px', fontWeight: 600 } as const;
+
+// Shows the choice at once instead of snapping back until the mill's next update; a refused choice goes back.
+function LiveSelect({ value, onChoose, ...props }: Omit<SelectHTMLAttributes<HTMLSelectElement>, 'value' | 'onChange'> & {
+  value: string; onChoose: (v: string) => Promise<{ accepted: boolean }> | undefined;
+}) {
+  const [pending, setPending] = useState<{ chosen: string; over: string } | null>(null);
+  if (pending && pending.over !== value) setPending(null); // the mill's value has changed: it takes over
+  return (
+    <select {...props} value={pending?.over === value ? pending.chosen : value}
+      onChange={async e => {
+        const chosen = e.target.value;
+        setPending({ chosen, over: value });
+        const r = await onChoose(chosen);
+        if (!r?.accepted) setPending(null);
+      }} />
+  );
+}
+
+type BatchAction = 'ResumeBatch' | 'AbortBatch';
+// a feed cut off by a restart, as read back from the scale (dosed is null when the scale cannot tell)
+type Recount = { ingredientName: string; target: number; dosed: number | null; problem?: string };
 
 // a finished batch as the history returns it: only the dosing figures
 type HistoryBatch = Omit<BackendBatch, 'dosingSteps'> & {
@@ -136,7 +157,8 @@ export function QueueTab() {
   const [dosingDismissed, setDosingDismissed] = useState<string | null>(null); // dosing-error popup closed for this batch/step
   // questions the backend asks before going on: queue-time warnings, a scale that disagrees on resume
   const [warnAsk, setWarnAsk] = useState<{ warnings: string[]; action: string; targetId?: string; data: Record<string, unknown> } | null>(null);
-  const [mismatchAsk, setMismatchAsk] = useState<{ saved: number; current: number; ingredientName: string } | null>(null);
+  const [mismatchAsk, setMismatchAsk] = useState<{ saved: number; current: number; ingredientName: string; params: Record<string, unknown> } | null>(null);
+  const [recountAsk, setRecountAsk] = useState<{ action: BatchAction; params: Record<string, unknown>; items: Recount[] } | null>(null);
 
   const backend = useBackend();
   const { equipment, connections } = useMillStore();
@@ -173,14 +195,13 @@ export function QueueTab() {
 
 
   function handleHmDestChange(hmId: string, dest: string) {
-    const group = hmGroupMap.get(hmId) ?? [hmId];
-    if (backend?.connected) {
-      // stopped mills sharing the path follow along, where their own flow path reaches it
-      for (const id of group) {
-        const other = backendEqMap.get(id);
-        if (id === hmId || (!other?.destinationLocked && (!dest || other?.destinations?.includes(dest)))) backend.sendCommand('SetHammermillDestination', id, { destination: dest });
-      }
+    if (!backend?.connected) return;
+    // stopped mills sharing the path follow along, where their own flow path reaches it
+    for (const id of hmGroupMap.get(hmId) ?? [hmId]) {
+      const other = backendEqMap.get(id);
+      if (id !== hmId && !other?.destinationLocked && (!dest || other?.destinations?.includes(dest))) backend.sendCommand('SetHammermillDestination', id, { destination: dest });
     }
+    return backend.sendCommand('SetHammermillDestination', hmId, { destination: dest });
   }
 
   function handleHmToggle(hmId: string) {
@@ -192,8 +213,16 @@ export function QueueTab() {
 
   const isPaused = activeBatchEntry?.state === 'PAUSED' || activeBatchEntry?.state === 'PAUSING';
 
+  // Resume / Abort: the backend may first ask about the scale (a mismatch, or a feed cut off by a restart)
+  async function sendBatch(action: BatchAction, params: Record<string, unknown>) {
+    if (!backend?.connected) return;
+    const r = await backend.sendCommand(action, undefined, params);
+    setMismatchAsk(!r.accepted && r.reason === 'Scale mismatch' ? { ...(r.data as { saved: number; current: number; ingredientName: string }), params } : null);
+    setRecountAsk(!r.accepted && r.reason === 'Recount' ? { action, params, items: (r.data as { recount: Recount[] }).recount } : null);
+  }
+
   async function handleCancelConfirm() {
-    if (backend?.connected) await backend.sendCommand('AbortBatch', undefined, { mode: 'cancel', acknowledged: true });
+    await sendBatch('AbortBatch', { mode: 'cancel', acknowledged: true });
     setCancelAckOpen(false); setAbortMenu(false);
   }
 
@@ -205,12 +234,9 @@ export function QueueTab() {
     setNewBatchOpen(false); setEditBatchId(null);
   }
 
-  async function handleResume(rebaseline = false) {
-    if (!backend?.connected) return;
+  function handleResume() {
     setAbortMenu(false); setDosingDismissed(null);
-    const r = await backend.sendCommand('ResumeBatch', undefined, rebaseline ? { rebaseline: true } : undefined);
-    if (!r.accepted && r.reason === 'Scale mismatch') setMismatchAsk(r.data as { saved: number; current: number; ingredientName: string });
-    else setMismatchAsk(null);
+    sendBatch('ResumeBatch', {});
   }
 
   const aborted = activeBatchEntry?.state === 'ABORTED_HOLD';
@@ -240,13 +266,13 @@ export function QueueTab() {
                   <div style={{ color: batchDestBinFull ? 'var(--orange)' : 'var(--fg-dim)', marginTop: '2px' }}>
                     Dest:{' '}
                     {unloadStarted ? activeBatchEntry.destination : (
-                      <select aria-label="Batch destination" value={activeBatchEntry.destination}
-                        onChange={e => backend?.sendCommand('SetBatchDestination', undefined, { destination: e.target.value })}
+                      <LiveSelect aria-label="Batch destination" value={activeBatchEntry.destination}
+                        onChoose={destination => backend?.sendCommand('SetBatchDestination', undefined, { destination })}
                         style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '3px', color: 'var(--fg-bright)', padding: '4px 8px', fontSize: '12px' }}>
                         {/* a current destination that lost its path still reads correctly, but is not offered */}
                         {!batchDestBins.some(b => b.id === activeBatchEntry.destination) && <option value={activeBatchEntry.destination} hidden>{activeBatchEntry.destination}</option>}
                         {batchDestBins.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
-                      </select>
+                      </LiveSelect>
                     )}
                     {batchDestBinFull && ' — BIN FULL'}
                   </div>
@@ -263,9 +289,9 @@ export function QueueTab() {
                 <div className="flex gap-2">
                   {(aborted || (abortMenu && canAbort)) ? (
                     <>
-                      <button onClick={() => { setAbortMenu(false); backend.sendCommand('AbortBatch', undefined, { mode: 'mixUnload' }); }}
+                      <button onClick={() => { setAbortMenu(false); sendBatch('AbortBatch', { mode: 'mixUnload' }); }}
                         style={{ ...btnBase, background: 'var(--green)', color: '#000' }}>Mix + Unload</button>
-                      <button onClick={() => { setAbortMenu(false); backend.sendCommand('AbortBatch', undefined, { mode: 'unload' }); }}
+                      <button onClick={() => { setAbortMenu(false); sendBatch('AbortBatch', { mode: 'unload' }); }}
                         style={{ ...btnBase, background: 'var(--orange)', color: '#000' }}>Unload</button>
                       <button onClick={() => setCancelAckOpen(true)}
                         style={{ ...btnBase, background: 'var(--red)', color: '#fff' }}>Cancel Batch</button>
@@ -336,14 +362,14 @@ export function QueueTab() {
                       </button>
                       <div className="flex flex-col gap-1">
                         <span style={{ color: 'var(--fg-dim)', fontSize: '11px' }}>Destination</span>
-                        <select aria-label={`${beq?.name ?? hm.name} destination`} value={destId} disabled={destLocked}
-                          onChange={e => handleHmDestChange(hm.id, e.target.value)}
+                        <LiveSelect aria-label={`${beq?.name ?? hm.name} destination`} value={destId} disabled={destLocked}
+                          onChoose={dest => handleHmDestChange(hm.id, dest)}
                           style={{ background: 'var(--bg)', border: '1px solid var(--border)', borderRadius: '3px', color: destLocked ? 'var(--fg-dim)' : 'var(--fg-bright)', padding: '4px 8px', fontSize: '12px', cursor: destLocked ? 'not-allowed' : 'pointer' }}>
                           <option value="">---</option>
                           {/* a current destination that lost its path still reads correctly, but is not offered */}
                           {destId && !destChoices.some(b => b.id === destId) && <option value={destId} hidden>{destId} (no flow path)</option>}
                           {destChoices.map(b => <option key={b.id} value={b.id}>{b.name}</option>)}
-                        </select>
+                        </LiveSelect>
                         {destLocked && <span style={{ color: 'var(--fg-dim)', fontSize: '11px' }}>{inHand ? 'Take out of Hand to change' : 'Disable to change'}</span>}
                       </div>
                     </div>
@@ -515,6 +541,29 @@ export function QueueTab() {
         </ModalOverlay>
       )}
 
+      {/* Resume / Abort after a restart during a feed: the scale says how much went in */}
+      {recountAsk && (
+        <ModalOverlay onClose={() => setRecountAsk(null)}>
+          <div style={{ fontWeight: 600, fontSize: '13px', marginBottom: '8px', color: 'var(--fg-bright)' }}>The mill restarted during a feed</div>
+          <div style={{ fontSize: '12px', color: 'var(--fg)', marginBottom: '14px' }}>
+            {recountAsk.items.map((i, n) => (
+              <div key={n} style={{ marginBottom: '6px', color: i.dosed === null ? 'var(--orange)' : 'var(--fg)' }}>
+                {i.dosed === null
+                  ? `${i.problem}. The amount of ${i.ingredientName} fed is not known: only the last saved amount is recorded.`
+                  : `${i.ingredientName}: the scale shows ${i.dosed} lbs already in, of ${i.target} lbs.`}
+              </div>
+            ))}
+            Confirm only if nothing was added to or removed from the scale while the mill was down.
+          </div>
+          <div className="flex gap-2 justify-end">
+            <button onClick={() => setRecountAsk(null)}
+              style={{ ...btnBase, background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--border)' }}>Close</button>
+            <button onClick={() => sendBatch(recountAsk.action, { ...recountAsk.params, recount: true })}
+              style={{ ...btnBase, background: 'var(--accent)', color: '#000' }}>{recountAsk.action === 'ResumeBatch' ? 'Use Scale and Resume' : 'Confirm Abort'}</button>
+          </div>
+        </ModalOverlay>
+      )}
+
       {/* Resume: the scale no longer matches the saved progress */}
       {mismatchAsk && (
         <ModalOverlay onClose={() => setMismatchAsk(null)}>
@@ -526,7 +575,7 @@ export function QueueTab() {
           <div className="flex gap-2 justify-end">
             <button onClick={() => setMismatchAsk(null)}
               style={{ ...btnBase, background: 'var(--bg)', color: 'var(--fg)', border: '1px solid var(--border)' }}>Close</button>
-            <button onClick={() => handleResume(true)}
+            <button onClick={() => sendBatch('ResumeBatch', { ...mismatchAsk.params, rebaseline: true })}
               style={{ ...btnBase, background: 'var(--accent)', color: '#000' }}>Re-baseline and Resume</button>
           </div>
         </ModalOverlay>
