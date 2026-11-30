@@ -8,7 +8,7 @@ import {
   NX_CARD_CATALOG, NX_BUS_POWER_BUDGET_W, NX_MAX_UNITS, ECC_MODEL_MIN_CYCLE_US,
   EQUIPMENT_DEFS,
 } from './types.js';
-import { verifyEthercatRack, discoverRack, syncIoConf, clearCouplerErrors, runRs1201Calibration, SCALE_ID_RE, type ScaleCalStep } from './ethercat.js';
+import { verifyEthercatRack, discoverRack, generateIoConf, syncIoConf, clearCouplerErrors, runRs1201Calibration, SCALE_ID_RE, type ScaleCalStep } from './ethercat.js';
 import { MovingAverage, OnDelay, LoadPid, RelayTuner, scaleLinear } from './loadControl.js';
 import { Debounce } from './monitors.js';
 import { scaleLines, freefallAdjust, toleranceFor, feedsOnlyHammermill, flowPath, round1 } from './batchLogic.js';
@@ -34,6 +34,7 @@ const MAX_DT_MS = 500;
 // glitches die away but a chattering bus still trips; once tripped, only this long fully healthy clears it.
 const BUS_TRIP_MS = 200;
 const BUS_RECOVER_MS = 2000;
+const RACK_CHECK_MS = 5000; // least time between automatic card reads
 // The whole fault list goes to every screen 5 times a second, so only this many are held; the database keeps all of them.
 const MAX_FAULTS = 200;
 const SETTLE_MS = 2000;
@@ -51,9 +52,9 @@ const BYPASSABLE = ['runConfirmAux', 'vfdAuxInput', 'motorAuxInput', 'analogLoad
   'highLevelInput', 'lowLevelInput'];
 // Faults that latch their equipment in 'fault' until reset (restored on boot if the equipment state was lost).
 const TRIP_CODES = ['E-MT-01', 'E-MT-02', 'E-MT-03', 'E-LD-01', 'E-LD-03', 'E-GT-01', 'E-GT-03', 'E-GT-04', 'W-GT-02'];
-// Level faults follow their own cause and clear themselves (E-stop, bus/rack, open sensor, level switches, low speed warning);
+// Level faults follow their own cause and clear themselves (E-stop, I/O missing, open sensor, level switches, low speed warning);
 // the operator's reset leaves them alone. Every other code is latched like the PLC's FaultReset list: it stays until reset.
-const LEVEL_FAULT = /^(E-ES-01|E-OM-|W-OM-|W-AI-|W-LV-|W-MT-02)/;
+const LEVEL_FAULT = /^(E-ES-01|E-OM-03|W-OM-|W-AI-|W-LV-|W-MT-02)/;
 type LoadMon = { avgSize: number; avg: MovingAverage; hiWarn: OnDelay; hiPause: OnDelay; pid: LoadPid; tuner?: RelayTuner; tuneBase?: number; tuneWasAuto?: boolean };
 
 // One hammermill refill cycle: all path equipment is requested at once and runs until the destination high switch.
@@ -157,6 +158,9 @@ export class Mill {
   private hornOn = false;
   private intervalHandle: ReturnType<typeof setInterval> | null = null;
   private rackBusy = false; // a bus read or calibration is running in the background (see busJob)
+  private rackCheckDue = true; // the cards have not been read since the bus last (re)connected (see updateBusHealth)
+  private rackChecking = false;
+  private rackWaitMs = 0; // time until the next automatic card read is allowed
   private onChange?: () => void;
 
   constructor() {
@@ -675,6 +679,7 @@ export class Mill {
         const f = this.faults.find(f => f.id === cmd.targetId && f.active);
         if (!f) return reject('Fault not found');
         if (f.code === 'E-ES-01') return reject('The E-stop fault clears itself when the E-stop circuit is back');
+        if (this.causePresent(f.code)) return reject('Still faulted - it can be cleared once the cause is solved');
         f.active = false;
         f.clearedAt = new Date().toISOString();
         persistFault(f);
@@ -1201,7 +1206,6 @@ export class Mill {
           discoveredRack: this.omronConfig.discoveredRack, // survives reconfiguration — it's rack-level, not per-card
         };
         this.validateRack();
-        this.clearRackFault();
         // NX-ECC: the rack read below writes io.conf once, after reading the rack - no extra restart here
         this.buildSignals(this.omronConfig.couplerType !== 'NX-ECC');
         // every save verifies the rack against the bus (a mismatch raises the rack fault, as the old Verify Rack did)
@@ -1327,6 +1331,7 @@ export class Mill {
     if (state && this.lastDaemonStartUs !== null && state.daemonStartUs !== this.lastDaemonStartUs) {
       const hadOverrides = Object.keys(this.ioOverrides).length > 0;
       this.ioOverrides = {};
+      this.rackCheckDue = true;
       if (hadOverrides) {
         this.raiseFault('OMRON', 'WARNING',
           'io_daemon restarted — forced outputs were cleared; re-force from Commissioning if still needed', 'W-OM-02');
@@ -1335,13 +1340,19 @@ export class Mill {
     }
     if (state) this.lastDaemonStartUs = state.daemonStartUs;
 
+    // E-OM-01 and E-OM-02 latch (see causePresent). The cards are read again on every (re)connection, and every few seconds
+    // while the bus is down: a coupler with a card pulled may never reach OP, and the rack fault is what names the card.
+    if (this.busTripped) this.rackCheckDue = true;
+    this.rackWaitMs = Math.max(0, this.rackWaitMs - dt);
+    if (this.rackCheckDue && !this.rackWaitMs && !this.rackChecking && !this.rackBusy
+      && (this.busTripped || this.busGoodMs >= BUS_RECOVER_MS)) void this.checkRack();
+
     if (this.busTripped) {
       this.ioFaultShutdown('E-OM-02', state
         ? 'EtherCAT process data invalid (link down or incomplete working counter)'
         : 'io_daemon not reporting (not running, or state file stale)');
-    } else if (!unhealthy) {
-      this.clearFault('E-OM-02');
     }
+    this.verifyRack();
     const missing = state?.missing;
     if (missing?.length) {
       this.ioFaultShutdown('E-OM-03', `I/O not on the bus: ${missing.slice(0, 6).join(', ')}${missing.length > 6 ? ` and ${missing.length - 6} more` : ''}`);
@@ -1722,7 +1733,7 @@ export class Mill {
     let cleared = 0, kept = 0;
     for (const f of this.faults) {
       if (!f.active) continue;
-      if (LEVEL_FAULT.test(f.code)) { kept++; continue; }
+      if (LEVEL_FAULT.test(f.code) || this.causePresent(f.code)) { kept++; continue; }
       f.active = false; f.clearedAt = now;
       persistFault(f);
       cleared++;
@@ -3137,6 +3148,27 @@ export class Mill {
     this.verifyRack();
   }
 
+  // Read-only check of the cards against the bus: io.conf and the saved PDO map change only on Save / Read Rack.
+  private async checkRack() {
+    const om = this.omronConfig, lastRead = om.lastReadAt, busUp = !this.busTripped;
+    this.rackChecking = true; // not rackBusy: the operator must still be able to save the rack while the bus is down
+    this.rackWaitMs = RACK_CHECK_MS;
+    try {
+      const result = await verifyEthercatRack({ ...om }); // a copy: the read stores its PDO map on what it is given
+      // nothing readable, or a Save / Read Rack has taken over meanwhile: leave it due
+      if (result.unread || this.rackBusy || om !== this.omronConfig || om.lastReadAt !== lastRead) return;
+      om.cards = result.cards;
+      om.lastReadAt = new Date().toISOString();
+      this.validateRack();
+      om.warnings.push(...result.warnings, ...generateIoConf(om, this.signals, this.equipment.values(), this.scaleConfigs).warnings);
+      if (busUp) this.rackCheckDue = false;
+    } catch (e) {
+      console.error('Rack check failed:', e);
+    } finally {
+      this.rackChecking = false;
+    }
+  }
+
   private validateRack() {
     const om = this.omronConfig;
     om.warnings = [];
@@ -3201,15 +3233,23 @@ export class Mill {
         mismatched.push(`Slot ${card.slot}: expected ${card.model}, got ${card.actual ?? 'empty'}`);
       }
     }
-    if (mismatched.length > 0) {
-      this.rackFaultShutdown(mismatched);
-    } else {
-      this.clearRackFault(); // the latest rack read matches again (e.g. a reseated card)
-    }
+    if (mismatched.length > 0) this.rackFaultShutdown(mismatched);
+  }
+
+  // E-OM-01 (rack) and E-OM-02 (bus) latch: neither clears itself, and Clear / Reset do nothing while the cause is there.
+  private causePresent(code: string): boolean {
+    const om = this.omronConfig;
+    if (code === 'E-OM-01') return om.couplerType !== 'none' && (!om.rackVerified || om.cards.some(c => c.status === 'mismatch' || c.status === 'missing'));
+    // the bus is only good again once the cards have been read on the new connection
+    if (code === 'E-OM-02') return om.couplerType === 'NX-ECC' && (this.busTripped || this.rackCheckDue);
+    return false;
   }
 
   private rackFaultShutdown(mismatched: string[]) {
-    this.ioFaultShutdown('E-OM-01', `Rack mismatch: ${mismatched.join('; ')}`);
+    const message = `Rack mismatch: ${mismatched.join('; ')}`;
+    const latched = this.faults.find(f => f.code === 'E-OM-01' && f.active);
+    if (latched && latched.message !== message) { latched.message = message; persistFault(latched); } // name what is wrong now
+    this.ioFaultShutdown('E-OM-01', message);
   }
 
   // Shared fail-safe response for any I/O-layer fault (rack mismatch, or
@@ -3238,8 +3278,6 @@ export class Mill {
       persistBatch(b);
     }
   }
-
-  private clearRackFault() { this.clearFault('E-OM-01'); }
 
   private clearFault(code: string, eqId?: string) {
     const idx = this.faults.findIndex(f => f.code === code && f.active && (!eqId || f.equipment === eqId));

@@ -65,7 +65,7 @@ const badId = generateIoConf(om, [], [], [{ id: 'SC 2', name: 'S', connectionTyp
 assert.ok(!badId.conf.includes('channel') && badId.warnings.length === 1);
 
 // rack read against a fake `ethercat` CLI: reading never disturbs the bus, and a partial or empty read keeps the good map
-let pdoReads = 0, partial = false, empty = false, disturbed = 0;
+let pdoReads = 0, partial = false, empty = false, stale = false, disturbed = 0;
 const cp = require('child_process'), fs = require('fs');
 const confPath = require('path').join(require('os').tmpdir(), `io-check-${process.pid}.conf`);
 process.env.FEEDMILL_IO_CONF_PATH = confPath; // never touch a real io.conf
@@ -82,7 +82,7 @@ const answer = (cmd: string, args: string[]) => {
   }
   pdoReads++;
   if (empty) return '';
-  return 'RxPDO 0x1600\n PDO entry 0x7002:01, 16 bit\n' + (partial ? '' : 'TxPDO 0x1a00\n PDO entry 0x6022:01, 16 bit\n');
+  return 'RxPDO 0x1600\n PDO entry 0x7002:01, 16 bit\n' + (partial ? '' : 'TxPDO 0x1a00\n PDO entry 0x6022:01, 16 bit\n' + (stale ? ' PDO entry 0x6040:01, 16 bit\n' : ''));
 };
 cp.execFile = (cmd: string, args: string[], _opts: unknown, done: (e: null, out: string, err: string) => void) => { setImmediate(() => done(null, answer(cmd, args), '')); };
 const rackOm: any = { couplerType: 'NX-ECC', eccModel: 'NX-ECC203', cards: [card(1, 'NX-OD5256'), card(2, 'NX-ID5442')] };
@@ -91,6 +91,13 @@ const rackOm: any = { couplerType: 'NX-ECC', eccModel: 'NX-ECC203', cards: [card
   assert.equal(pdoReads, 1); assert.ok(read.cards.every(c => c.status === 'ok'));
   assert.equal(read.cards.map(c => c.actual).join(), 'NX-OD5256,NX-ID5442', 'actual is the module in the slot, not the coupler');
   assert.equal((await discoverRack()).cards.map(c => c.model).join(), 'NX-OD5256,NX-ID5442', 'only the installed units, no phantom cards');
+  stale = true; // a unit pulled: its I/O data is still listed, its module ident reads 0
+  const pulled = await discoverRack();
+  assert.equal(pulled.cards.map(c => c.model).join(), 'NX-OD5256,NX-ID5442', 'the pulled unit is not loaded');
+  assert.ok(pulled.warnings.some(w => w.startsWith('Unit 3: no unit detected')) && !pulled.warnings.some(w => w.includes('whole module list')));
+  const three = await verifyEthercatRack({ ...rackOm, cards: [...rackOm.cards, card(3, 'NX-AD3203')] });
+  assert.equal(three.cards[2].status, 'missing');
+  stale = false;
   for (const lose of [() => { partial = true; }, () => { empty = true; }]) {
     lose();
     const gone = await verifyEthercatRack(rackOm);

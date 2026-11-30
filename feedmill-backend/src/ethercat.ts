@@ -239,6 +239,11 @@ export function cardsFromRack(entries: PdoEntry[], idents: (number | null)[], un
   for (let u = 1; u <= unitCount; u++) {
     const ins = entries.filter(e => e.dir === 'input' && unitOf(e) === u);
     const outs = entries.filter(e => e.dir === 'output' && unitOf(e) === u);
+    // 0 = the module list says nothing is fitted here, whatever I/O data the coupler still lists (null/absent = not read)
+    if (idents[u] === 0) {
+      warnings.push(`Unit ${u}: no unit detected at this position${ins.length || outs.length ? ' (the coupler still lists I/O data for it)' : ''} — not added`);
+      continue;
+    }
     const ident = idents[u] ?? undefined;
     const known = ident === undefined ? undefined : Object.entries(NX_CARD_IDENTS).find(([, v]) => v === ident)?.[0];
     if (known) { cards.push({ slot: u, model: known, ident, confidence: 'ident' }); continue; }
@@ -266,17 +271,18 @@ export async function discoverRack(): Promise<RackDiscovery> {
   if (!coupler) return { ok: false, error: 'No EtherCAT slaves detected on the bus', cards: [], warnings: [] };
   const eccMatch = /ECC20([23])/i.exec(coupler.name);
   const entries = await getRackPdoEntries(0);
-  // CoE 0xF050:00 is the size of the list (always 125, W519 A-7), NOT the number of units: read positions until one is empty
-  const idents: (number | null)[] = [null];
-  for (let i = 1; i <= NX_MAX_UNITS; i++) {
-    const ident = await getSlotModuleIdent(i);
-    if (!ident) break;
-    idents[i] = ident;
-  }
   const unitOf = (e: PdoEntry) => ((e.index - (e.dir === 'input' ? 0x6000 : 0x7000)) >> 5) + 1;
   const lastWithData = Math.max(0, ...entries.map(unitOf));
-  const { cards, warnings } = cardsFromRack(entries, idents, Math.max(idents.length - 1, lastWithData));
-  if (idents.length - 1 < Math.max(1, lastWithData)) warnings.push('Could not read the whole module list (CoE 0xF050): units without process data, such as power units, may be missing');
+  // CoE 0xF050:00 is the size of the list (always 125, W519 A-7), NOT the number of units: read positions until one is empty
+  // and there is no I/O data further on
+  const idents: (number | null)[] = [null];
+  for (let i = 1; i <= NX_MAX_UNITS; i++) {
+    idents[i] = await getSlotModuleIdent(i);
+    if (!idents[i] && i >= lastWithData) break;
+  }
+  const lastDetected = Math.max(0, ...idents.map((v, i) => v ? i : 0));
+  const { cards, warnings } = cardsFromRack(entries, idents, Math.max(lastDetected, lastWithData));
+  if (idents.slice(1).includes(null)) warnings.push('Could not read the whole module list (CoE 0xF050): units without process data, such as power units, may be missing');
   if (!entries.length) warnings.push('The coupler exposes no process data entries yet');
   return { ok: true, couplerName: coupler.name, eccModel: eccMatch ? `NX-ECC20${eccMatch[1]}` : undefined, cards, warnings };
 }
@@ -286,10 +292,11 @@ export async function discoverRack(): Promise<RackDiscovery> {
  * yet). Reads the coupler's product ID and PDO entry lists ONCE (position 0
  * — the whole rack is one slave) and caches them on om.discoveredRack; each
  * card's own entry/entries are then sliced out fresh via allocateRackEntries. */
-export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRackCard[]; warnings: string[] }> {
+export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRackCard[]; warnings: string[]; unread?: boolean }> {
   const master = await getMasterStatus();
   if (!master.toolAvailable) {
     return {
+      unread: true,
       cards: om.cards.map(c => ({ ...c, actual: c.model, status: 'ok' as const })),
       warnings: [`cannot reach the EtherCAT master (${master.error ?? 'unknown reason'}) — showing an unverified rack, not a live read`],
     };
@@ -307,7 +314,7 @@ export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRa
   const coupler = slaves.find(s => s.position === 0);
   if (!coupler) {
     warnings.push('No EtherCAT slaves detected on the bus');
-    return { cards: om.cards.map(c => ({ ...c, actual: undefined, status: 'missing' as const })), warnings };
+    return { cards: om.cards.map(c => ({ ...c, actual: undefined, status: 'missing' as const })), warnings, unread: true };
   }
   const expectedCoupler = om.eccModel.replace('NX-', '');
   if (!coupler.name.toUpperCase().includes(expectedCoupler)) {
@@ -356,6 +363,10 @@ export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRa
       : undefined;
     const card = { ...unread, actual };
     if (card.status !== 'ok') return card;
+    if (actualIdent === 0) { // nothing fitted, even if the coupler still lists I/O data for the position
+      warnings.push(`${card.model} in slot ${card.slot}: no unit detected in this slot`);
+      return { ...card, status: 'missing' as const };
+    }
     const expectedIdent = NX_CARD_IDENTS[card.model];
     if (expectedIdent === undefined) {
       // no confirmed ident for this model — can't verify beyond PDO-count allocation, but surface what the bus reports so it can be added
@@ -376,7 +387,8 @@ export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRa
   };
   for (const card of cards) identifiedCards.push(await identify(card));
 
-  return { cards: identifiedCards, warnings };
+  // a coupler still starting up, or no I/O list at all, says nothing about the cards (the automatic check ignores it)
+  return { cards: identifiedCards, warnings, unread: !rackEntries.length || /^init/i.test(coupler.state) };
 }
 
 // Analog (AI/AO) and load-cell (SCALE) channels need a per-model confirmed

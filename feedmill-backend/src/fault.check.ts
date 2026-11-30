@@ -90,15 +90,18 @@ scan(5); assert.equal(m.activeBatch.state, 'PAUSED');
 cmd('ResetFaults'); scan(5); assert.equal(m.activeBatch.state, 'PAUSED', 'reset does not resume the batch');
 assert.ok(!active('E-BA-04'));
 
-// ── bus health: a lone glitch is ignored, a chattering or dead bus trips once, only a steady bus clears it ──
+// ── bus health: a lone glitch is ignored, a chattering or dead bus trips once, the fault latches until a steady bus ──
+const checkRack = m.checkRack; m.checkRack = async () => { m.rackCheckDue = false; }; // the card check has its own section below
 reset(); Object.assign(m.omronConfig, { couplerType: 'NX-ECC', rackVerified: true }); m.dtMs = 20; m.lastDaemonStartUs = null;
 const bus = (healthy: boolean, n = 1) => { for (let i = 0; i < n; i++) m.updateBusHealth({ healthy, daemonStartUs: 1, atUs: 0, inputs: {}, rotation: {} }); };
 const busFaults = () => m.faults.filter((f: any) => f.code === 'E-OM-02').length;
 bus(true, 5); bus(false); bus(true, 100); assert.equal(busFaults(), 0, 'one bad sample');
 for (let i = 0; i < 1000; i++) bus(i % 2 === 0);
 assert.ok(active('E-OM-02') && busFaults() === 1, 'chattering bus: one fault, not hundreds');
-bus(true, 50); assert.ok(active('E-OM-02'), '1 s healthy is not enough');
-bus(true, 60); assert.ok(!active('E-OM-02'), 'cleared after 2 s healthy');
+const clear = (code: string) => cmd('ClearFault', m.faults.find((f: any) => f.code === code && f.active).id);
+bus(true, 50); assert.equal(clear('E-OM-02').accepted, false, '1 s healthy is not enough'); cmd('ResetFaults'); assert.ok(active('E-OM-02'));
+bus(true, 60); assert.ok(active('E-OM-02'), 'latched: it does not clear itself');
+assert.equal(clear('E-OM-02').accepted, true); assert.ok(!active('E-OM-02'));
 bus(false, 9); assert.ok(!active('E-OM-02')); bus(false); assert.ok(active('E-OM-02'), 'trips after 200 ms bad');
 
 // ── the fault list sent to the screens is limited; active faults are never dropped ──
@@ -121,7 +124,43 @@ reset(); m.omronConfig.couplerType = 'none';
 const probe = () => cmd('ReadOmronRack', undefined, { probe: true });
 const first: any = probe(); assert.ok(first.later);
 assert.match((probe() as any).reason, /rack is being read/i);
-first.later.then(() => {
+first.later.then(async () => {
   assert.equal(m.guardConfigEdit(), null, 'free again once it has answered');
+  await reconnect();
   console.log('fault checks passed');
 }).catch((e: unknown) => { console.error(e); process.exit(1); });
+
+// ── a card pulled, then the coupler power cycled: the cards are read, and the rack fault stays after the bus is back ──
+async function reconnect() {
+  // fake `ethercat` CLI: the coupler still lists I/O data for slot 2, but only slot 1 has a unit
+  require('child_process').execFile = (_c: string, args: string[], _o: unknown, done: (e: null, out: string, err: string) => void) => {
+    const out = args[0] === 'master' ? 'Phase: Operation\nLink: UP\n'
+      : args[0] === 'slaves' ? (args.includes('-v') ? 'Product code: 0x000000a7\n' : '0  0:0  PREOP  E  NX-ECC203\n')
+      : args[0] === 'pdos' ? 'RxPDO 0x1600\n PDO entry 0x7000:01, 16 bit\nTxPDO 0x1a00\n PDO entry 0x6020:01, 16 bit\n'
+      : args.includes('0xf050') && args[args.length - 1] === '1' ? '0x00135256 1266262\n' : '0x00 0\n';
+    setImmediate(() => done(null, out, ''));
+  };
+  reset(); m.checkRack = checkRack; m.dtMs = 100; m.busTripped = false; m.busBadMs = m.busGoodMs = 0; m.lastDaemonStartUs = null;
+  Object.assign(m.omronConfig, { couplerType: 'NX-ECC', rackVerified: true,
+    cards: [{ slot: 1, model: 'NX-OD5256', status: 'ok' }, { slot: 2, model: 'NX-ID5442', status: 'ok' }] });
+  const read = async () => { while (m.rackChecking) await new Promise(r => setImmediate(r)); };
+  const rackFault = () => m.faults.find((f: any) => f.code === 'E-OM-01' && f.active);
+  // the coupler never reaches OP: the missing card is named while the bus is still down
+  bus(false, 5); assert.equal(m.guardConfigEdit(), null, 'the rack can still be saved during the read');
+  await read(); bus(false);
+  assert.ok(active('E-OM-02') && active('E-OM-01'));
+  assert.match(rackFault().message, /Slot 2: expected NX-ID5442, got empty/);
+  // the bus comes back: the comm fault can be cleared only once the cards have been read again, the rack fault cannot
+  const clear = (code: string) => cmd('ClearFault', m.faults.find((f: any) => f.code === code && f.active).id).accepted;
+  const id = rackFault().id;
+  bus(true, 25); assert.equal(clear('E-OM-02'), false, 'not until read after reconnecting');
+  bus(true, 40); await read(); bus(true);
+  assert.equal(clear('E-OM-02'), true);
+  assert.equal(clear('E-OM-01'), false, 'the card is still missing');
+  cmd('ResetFaults'); bus(true);
+  assert.equal(rackFault().id, id, 'the same latched fault, not a new one');
+  // solved: the fault stays until the operator clears it
+  m.omronConfig.cards = [{ slot: 1, model: 'NX-OD5256', status: 'ok' }]; bus(true, 5);
+  assert.ok(active('E-OM-01') && !active('E-OM-02'));
+  cmd('ResetFaults'); bus(true); assert.ok(!active('E-OM-01'));
+}
