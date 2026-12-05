@@ -133,7 +133,9 @@ first.later.then(async () => {
 // ── a card pulled, then the coupler power cycled: the cards are read, and the rack fault stays after the bus is back ──
 async function reconnect() {
   // fake `ethercat` CLI: the coupler still lists I/O data for slot 2, but only slot 1 has a unit
-  require('child_process').execFile = (_c: string, args: string[], _o: unknown, done: (e: null, out: string, err: string) => void) => {
+  let restarts = 0;
+  require('child_process').execFile = (c: string, args: string[], _o: unknown, done: (e: null, out: string, err: string) => void) => {
+    if (c === 'sudo' && args.includes('feedmill-io-daemon.service')) restarts++;
     const out = args[0] === 'master' ? 'Phase: Operation\nLink: UP\n'
       : args[0] === 'slaves' ? (args.includes('-v') ? 'Product code: 0x000000a7\n' : '0  0:0  PREOP  E  NX-ECC203\n')
       : args[0] === 'pdos' ? 'RxPDO 0x1600\n PDO entry 0x7000:01, 16 bit\nTxPDO 0x1a00\n PDO entry 0x6020:01, 16 bit\n'
@@ -142,7 +144,11 @@ async function reconnect() {
   };
   reset(); m.checkRack = checkRack; m.dtMs = 100; m.busTripped = false; m.busBadMs = m.busGoodMs = 0; m.lastDaemonStartUs = null;
   Object.assign(m.omronConfig, { couplerType: 'NX-ECC', rackVerified: true,
-    cards: [{ slot: 1, model: 'NX-OD5256', status: 'ok' }, { slot: 2, model: 'NX-ID5442', status: 'ok' }] });
+    cards: [{ slot: 1, model: 'NX-OD5256', status: 'ok' }, { slot: 2, model: 'NX-ID5442', status: 'ok' }],
+    discoveredRack: { productId: 0xa7, inputEntries: [], outputEntries: [{ index: 0x7000, subindex: 1, bits: 16, dir: 'output' }] } });
+  m.signals.push({ id: 'O:01.00', direction: 'DO', label: 'out' });
+  const sent = () => /output O:01\.00 (\d)/.exec(require('fs').readFileSync(process.env.FEEDMILL_IO_COMMAND_PATH, 'utf8'))?.[1];
+  m.ioOutputs['O:01.00'] = true;
   const read = async () => { while (m.rackChecking) await new Promise(r => setImmediate(r)); };
   const rackFault = () => m.faults.find((f: any) => f.code === 'E-OM-01' && f.active);
   // the coupler never reaches OP: the missing card is named while the bus is still down
@@ -150,6 +156,14 @@ async function reconnect() {
   await read(); bus(false);
   assert.ok(active('E-OM-02') && active('E-OM-01'));
   assert.match(rackFault().message, /Slot 2: expected NX-ID5442, got empty/);
+  m.computeOutputs(); assert.equal(sent(), '0', 'outputs held off on a rack mismatch');
+  // the daemon runs but the coupler stays out of OP: after 10 s the daemon is restarted (its unit rescans), once a minute at most
+  assert.equal(restarts, 0);
+  for (const [ms, want] of [[11_000, 1], [11_000, 1], [61_000, 2]] as const) {
+    m.clockMs += ms; m.rackWaitMs = 0; bus(false); await read();
+    assert.equal(restarts, want, `restarts after +${ms} ms`);
+  }
+  assert.ok(m.faults.some((f: any) => f.code === 'W-OM-04'));
   // the bus comes back: the comm fault can be cleared only once the cards have been read again, the rack fault cannot
   const clear = (code: string) => cmd('ClearFault', m.faults.find((f: any) => f.code === code && f.active).id).accepted;
   const id = rackFault().id;
@@ -162,5 +176,7 @@ async function reconnect() {
   // solved: the fault stays until the operator clears it
   m.omronConfig.cards = [{ slot: 1, model: 'NX-OD5256', status: 'ok' }]; bus(true, 5);
   assert.ok(active('E-OM-01') && !active('E-OM-02'));
+  m.computeOutputs(); assert.equal(sent(), '1', 'outputs back once the cards match');
   cmd('ResetFaults'); bus(true); assert.ok(!active('E-OM-01'));
+  m.rackCheckDue = true; m.computeOutputs(); assert.equal(sent(), '0', 'held until the cards are read on a new connection');
 }

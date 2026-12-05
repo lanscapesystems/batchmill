@@ -292,7 +292,7 @@ export async function discoverRack(): Promise<RackDiscovery> {
  * yet). Reads the coupler's product ID and PDO entry lists ONCE (position 0
  * — the whole rack is one slave) and caches them on om.discoveredRack; each
  * card's own entry/entries are then sliced out fresh via allocateRackEntries. */
-export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRackCard[]; warnings: string[]; unread?: boolean }> {
+export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRackCard[]; warnings: string[]; unread?: boolean; couplerState?: string }> {
   const master = await getMasterStatus();
   if (!master.toolAvailable) {
     return {
@@ -388,7 +388,7 @@ export async function verifyEthercatRack(om: OmronConfig): Promise<{ cards: IoRa
   for (const card of cards) identifiedCards.push(await identify(card));
 
   // a coupler still starting up, or no I/O list at all, says nothing about the cards (the automatic check ignores it)
-  return { cards: identifiedCards, warnings, unread: !rackEntries.length || /^init/i.test(coupler.state) };
+  return { cards: identifiedCards, warnings, unread: !rackEntries.length || /^init/i.test(coupler.state), couplerState: coupler.state };
 }
 
 // Analog (AI/AO) and load-cell (SCALE) channels need a per-model confirmed
@@ -502,6 +502,21 @@ export function generateIoConf(
   return { conf: lines.join('\n') + '\n', warnings };
 }
 
+/** Restarts the io_daemon; its unit rescans the bus before it starts (feedmill-io-daemon.service). */
+export function restartIoDaemon(): void {
+  try {
+    // Calling systemctl directly here goes through polkit (not sudo), which
+    // refuses an unattended non-root caller with "Interactive authentication
+    // required" -- install.sh's NOPASSWD sudoers grant is for exactly this
+    // command, so it must actually be invoked via sudo to take effect.
+    // Not waited for: the daemon's state file shows the result. An error means a dev machine, no daemon installed, or no
+    // permission to manage the service.
+    execFile('sudo', ['-n', '/bin/systemctl', 'restart', 'feedmill-io-daemon.service'], { timeout: 10000 }, () => {});
+  } catch {
+    // the command could not even be spawned
+  }
+}
+
 /** Writes the generated conf (if it changed) and restarts the daemon so it
  * picks up the new channel list — ecrt can't add PDO registrations to an
  * already-activated master, so a restart is required, not just a reload.
@@ -519,17 +534,7 @@ export function syncIoConf(
       const tmp = `${ioConfPath()}.tmp`;
       writeFileSync(tmp, conf, 'utf8');
       renameSync(tmp, ioConfPath());
-      try {
-        // Calling systemctl directly here goes through polkit (not sudo), which
-        // refuses an unattended non-root caller with "Interactive authentication
-        // required" -- install.sh's NOPASSWD sudoers grant is for exactly this
-        // command, so it must actually be invoked via sudo to take effect.
-        // Not waited for: the daemon's state file shows the result. An error means a dev machine, no daemon installed, or no
-        // permission to manage the service.
-        execFile('sudo', ['-n', '/bin/systemctl', 'restart', 'feedmill-io-daemon.service'], { timeout: 10000 }, () => {});
-      } catch {
-        // the command could not even be spawned
-      }
+      restartIoDaemon();
     }
   } catch {
     // e.g. /etc/feedmill isn't writable here (dev machine) — nothing generated

@@ -8,7 +8,7 @@ import {
   NX_CARD_CATALOG, NX_BUS_POWER_BUDGET_W, NX_MAX_UNITS, ECC_MODEL_MIN_CYCLE_US,
   EQUIPMENT_DEFS,
 } from './types.js';
-import { verifyEthercatRack, discoverRack, generateIoConf, syncIoConf, clearCouplerErrors, runRs1201Calibration, SCALE_ID_RE, type ScaleCalStep } from './ethercat.js';
+import { verifyEthercatRack, discoverRack, generateIoConf, syncIoConf, restartIoDaemon, clearCouplerErrors, runRs1201Calibration, SCALE_ID_RE, type ScaleCalStep } from './ethercat.js';
 import { MovingAverage, OnDelay, LoadPid, RelayTuner, scaleLinear } from './loadControl.js';
 import { Debounce } from './monitors.js';
 import { scaleLines, freefallAdjust, toleranceFor, feedsOnlyHammermill, flowPath, round1 } from './batchLogic.js';
@@ -35,6 +35,10 @@ const MAX_DT_MS = 500;
 const BUS_TRIP_MS = 200;
 const BUS_RECOVER_MS = 2000;
 const RACK_CHECK_MS = 5000; // least time between automatic card reads
+// A coupler seen out of OP this long while the daemon runs gets the daemon restarted (its unit rescans the bus first),
+// at most once per RECOVER_GAP_MS.
+const STUCK_MS = 10_000;
+const RECOVER_GAP_MS = 60_000;
 // The whole fault list goes to every screen 5 times a second, so only this many are held; the database keeps all of them.
 const MAX_FAULTS = 200;
 const SETTLE_MS = 2000;
@@ -161,6 +165,8 @@ export class Mill {
   private rackCheckDue = true; // the cards have not been read since the bus last (re)connected (see updateBusHealth)
   private rackChecking = false;
   private rackWaitMs = 0; // time until the next automatic card read is allowed
+  private notOpSince: number | null = null; // clockMs when the coupler was first seen out of OP with the daemon running
+  private lastRecoveryMs = -Infinity;
   private onChange?: () => void;
 
   constructor() {
@@ -3016,7 +3022,18 @@ export class Mill {
       const sigDef = this.signals.find(s => s.id === id);
       if (sigDef?.direction === 'DO' || sigDef?.direction === 'AO') this.ioOutputs[id] = val;
     }
-    writeIoCommand(this.ioOutputs, this.signals, this.omronConfig.cards);
+    // Rack mismatch, or the cards not yet read on this connection: a shifted card could put an output on the wrong point,
+    // so every output (horn, forces and Hand included) is sent off until the cards are read and match.
+    const out = this.outputsHeld()
+      ? Object.fromEntries(this.signals.filter(s => s.direction === 'DO' || s.direction === 'AO').map(s => [s.id, s.direction === 'DO' ? false : 0]))
+      : this.ioOutputs;
+    writeIoCommand(out, this.signals, this.omronConfig.cards);
+  }
+
+  private outputsHeld(): boolean {
+    const om = this.omronConfig;
+    if (om.couplerType === 'none' || !om.rackVerified) return false;
+    return om.cards.some(c => c.status === 'mismatch' || c.status === 'missing') || (om.couplerType === 'NX-ECC' && this.rackCheckDue);
   }
 
   // ── snapshot ──
@@ -3151,10 +3168,12 @@ export class Mill {
   // Read-only check of the cards against the bus: io.conf and the saved PDO map change only on Save / Read Rack.
   private async checkRack() {
     const om = this.omronConfig, lastRead = om.lastReadAt, busUp = !this.busTripped;
+    const daemonStuck = this.busState === 'fault'; // the daemon reports, but the bus data is invalid
     this.rackChecking = true; // not rackBusy: the operator must still be able to save the rack while the bus is down
     this.rackWaitMs = RACK_CHECK_MS;
     try {
       const result = await verifyEthercatRack({ ...om }); // a copy: the read stores its PDO map on what it is given
+      this.recoverStuckCoupler(daemonStuck && !!result.couplerState && !/^op/i.test(result.couplerState));
       // nothing readable, or a Save / Read Rack has taken over meanwhile: leave it due
       if (result.unread || this.rackBusy || om !== this.omronConfig || om.lastReadAt !== lastRead) return;
       om.cards = result.cards;
@@ -3167,6 +3186,22 @@ export class Mill {
     } finally {
       this.rackChecking = false;
     }
+  }
+
+  // The master maps the cards it saw when the daemon started: with one pulled since, the coupler refuses OP
+  // ("Invalid Input Mapping") until the daemon is restarted on a rescanned bus.
+  private recoverStuckCoupler(stuck: boolean) {
+    if (!stuck) { this.notOpSince = null; return; }
+    this.notOpSince ??= this.clockMs;
+    if (this.clockMs - this.notOpSince < STUCK_MS || this.clockMs - this.lastRecoveryMs < RECOVER_GAP_MS) return;
+    // an idle daemon (nothing in io.conf) never brings the coupler to OP: nothing to recover
+    if (!generateIoConf(this.omronConfig, this.signals, this.equipment.values(), this.scaleConfigs).conf.includes('\nchannel ')) return;
+    this.notOpSince = null;
+    this.lastRecoveryMs = this.clockMs;
+    console.warn('EtherCAT coupler stuck out of OP: restarting the I/O daemon on a rescanned bus');
+    this.raiseFault('OMRON', 'WARNING', 'EtherCAT coupler did not reach Operational - rescanned the bus and restarted the I/O daemon', 'W-OM-04');
+    this.clearFault('W-OM-04'); // one-shot notice, like W-OM-02
+    restartIoDaemon();
   }
 
   private validateRack() {

@@ -5,6 +5,10 @@ Requires=ethercat.service
 
 [Service]
 Type=simple
+# The master keeps the PDO mapping of the last start: after a card is pulled it would map the missing card again and the
+# coupler stays in PREOP ("Invalid Input Mapping"). The master is released while this unit is stopped, so rescan here.
+# A failed rescan must not stop the daemon starting.
+ExecStartPre=-/bin/sh -c 'ethercat rescan && sleep 2'
 ExecStart=/opt/feedmill/current/ethercat-rt/io-daemon /etc/feedmill/io.conf
 Restart=on-failure
 RestartSec=2
