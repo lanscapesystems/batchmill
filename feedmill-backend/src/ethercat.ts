@@ -112,10 +112,11 @@ const NX_CARD_IDENTS: Record<string, number> = {
   'NX-ID5442': 0x00115442,
   'NX-RS1201': 0x00251201,
   'NX-AD3203': 0x00213203,
+  'NX-DA3205': 0x00223205,
 };
-// NOT confirmed on hardware (same 0x00 + category + model digits pattern as above). Only used to pre-select the model on
+// NOT confirmed on hardware (analog outputs read 0x0022 + model digits, as the DA3205 does). Only used to pre-select the model on
 // Read from Coupler and to warn about a likely wrong model - never to reject a card.
-const NX_IDENT_HINTS: Record<number, string> = { 0x00233203: 'NX-DA3203', 0x00233205: 'NX-DA3205', 0x00233603: 'NX-DA3603' };
+const NX_IDENT_HINTS: Record<number, string> = { 0x00223203: 'NX-DA3203', 0x00223603: 'NX-DA3603' };
 // a scale ID becomes part of an io.conf channel name: the daemon splits lines on spaces, exits on a bad one, and keeps 31 chars
 export const SCALE_ID_RE = /^[A-Za-z0-9_-]{1,24}$/;
 
@@ -246,8 +247,13 @@ export function cardsFromRack(entries: PdoEntry[], idents: (number | null)[], un
     }
     const ident = idents[u] ?? undefined;
     const known = ident === undefined ? undefined : Object.entries(NX_CARD_IDENTS).find(([, v]) => v === ident)?.[0];
+    if (ident !== undefined && !ins.length && !outs.length) warnings.push(`Unit ${u}: the coupler lists no I/O data for it (identity 0x${ident.toString(16).padStart(8, '0')}) — if it is not a power unit, power cycle the coupler with the I/O daemon stopped and read again`);
     if (known) { cards.push({ slot: u, model: known, ident, confidence: 'ident' }); continue; }
-    if (!ins.length && !outs.length) { cards.push({ slot: u, model: u === 1 ? 'NX-PF0730' : 'NX-PD1000', ident, confidence: 'assumed' }); continue; }
+    if (!ins.length && !outs.length) { // a power unit, or an I/O unit whose data the coupler's mapping does not list
+      const hint = ident === undefined ? undefined : NX_IDENT_HINTS[ident];
+      cards.push({ slot: u, model: hint ?? (u === 1 ? 'NX-PF0730' : 'NX-PD1000'), ident, confidence: 'assumed' });
+      continue;
+    }
     const shape = unitShape(ins, outs);
     const candidates = shape ? NX_CARD_CATALOG.filter(d => d.category === shape.category && d.points === shape.points) : [];
     if (!candidates.length) {

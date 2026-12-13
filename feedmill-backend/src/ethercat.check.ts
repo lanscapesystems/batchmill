@@ -57,7 +57,10 @@ assert.equal(cardsFromRack([inE(u(3), 16)], [null], 3).cards.map(c => c.slot).jo
 assert.equal(NX_CARD_CATALOG.find(d => d.model === 'NX-DA3205')?.fullScale, 30000);
 assert.equal(allocateRackEntries([card(1, 'NX-DA3205')], [], [1, 2, 3, 4].map(i => outE(uo(1), 16, i))).get(1)!.status, 'ok');
 // an unconfirmed ident only pre-selects the likely model
-assert.equal(cardsFromRack([1, 2, 3, 4].map(i => outE(uo(1), 16, i)), [null, 0x00233205], 1).cards[0].model, 'NX-DA3205');
+assert.equal(cardsFromRack([1, 2, 3, 4].map(i => outE(uo(1), 16, i)), [null, 0x00223205], 1).cards[0].model, 'NX-DA3205');
+// a DA3205 whose outputs the coupler does not list is not a power unit: named from its ident, with a warning
+const unmapped = cardsFromRack([], [null, 0x00223205], 1);
+assert.equal(unmapped.cards[0].model, 'NX-DA3205'); assert.match(unmapped.warnings[0], /no I\/O data.*0x00223205/);
 
 // a scale ID with a space would make the daemon reject io.conf and exit: the scale is left out instead
 const om: any = { couplerType: 'NX-ECC', eccModel: 'NX-ECC203', cycleTimeUs: 5000, cards: [card(1, 'NX-RS1201')], discoveredRack: { productId: 1, inputEntries: rs(1), outputEntries: [] } };
