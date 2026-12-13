@@ -110,6 +110,15 @@ export class Mill {
   private outOr(sig: string | undefined, value: boolean) { if (sig) this.outImage[sig] = this.outImage[sig] === true || value; }
   // Forcing an OUTPUT is the commissioning tool: never while a batch is in progress or a hammermill is enabled.
   // (Input overrides are not guarded; they energize nothing.)
+  // A released output goes back to control logic: off/0 until something commands it (next scan rewrites what it drives).
+  private dropForces(ids = Object.keys(this.ioOverrides)) {
+    for (const id of ids) {
+      if (!(id in this.ioOverrides)) continue;
+      delete this.ioOverrides[id];
+      const dir = this.signals.find(s => s.id === id)?.direction;
+      if (dir === 'DO' || dir === 'AO') this.ioOutputs[id] = dir === 'DO' ? false : 0;
+    }
+  }
   private outputForcesActive() {
     return Object.keys(this.ioOverrides).some(id => { const d = this.signals.find(s => s.id === id)?.direction; return d === 'DO' || d === 'AO'; });
   }
@@ -736,7 +745,7 @@ export class Mill {
       case 'ClearOverride': {
         const sig = cmd.targetId;
         if (!sig) return reject('Missing signal');
-        delete this.ioOverrides[sig];
+        this.dropForces([sig]);
         // Released inputs get the real reading back on the next scan's readRealInputs();
         // released outputs get the next scan's control-logic value via computeOutputs().
         return ok();
@@ -746,7 +755,7 @@ export class Mill {
         const en = cmd.parameters?.enabled;
         if (typeof en !== 'boolean') return reject('Missing enabled');
         this.commissioningMode = en;
-        if (!en) this.ioOverrides = {}; // leaving commissioning mode drops every force (inputs and outputs)
+        if (!en) this.dropForces(); // leaving commissioning mode drops every force (inputs and outputs)
         return ok();
       }
 
@@ -1336,7 +1345,7 @@ export class Mill {
 
     if (state && this.lastDaemonStartUs !== null && state.daemonStartUs !== this.lastDaemonStartUs) {
       const hadOverrides = Object.keys(this.ioOverrides).length > 0;
-      this.ioOverrides = {};
+      this.dropForces();
       this.rackCheckDue = true;
       if (hadOverrides) {
         this.raiseFault('OMRON', 'WARNING',

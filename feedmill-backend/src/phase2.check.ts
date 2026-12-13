@@ -134,6 +134,11 @@ assert.equal(cmd('SetHammermillEnabled', 'HM-1', { enabled: true }).accepted, fa
 cmd('SetOverride', 'SOME_IN', { value: true }); assert.equal(m.outputForcesActive(), true);
 cmd('ClearOverride', 'OUT_X'); assert.equal(m.outputForcesActive(), false, 'an input override does not count'); cmd('ClearOverride', 'SOME_IN');
 cmd('SetOverride', 'SOME_IN', { value: true }); cmd('SetCommissioningMode', undefined, { enabled: false }); assert.deepEqual(m.ioOverrides, {}, 'disabling commissioning drops every force'); assert.equal(cmd('SetOverride', 'SOME_IN', { value: true }).accepted, false, 'no input force outside commissioning'); cmd('SetCommissioningMode', undefined, { enabled: true });
+// a released output drops to off/0 when nothing else drives it, on release and on leaving commissioning mode
+m.signals.push({ id: 'AO_X', direction: 'AO', label: 'x' });
+cmd('SetOverride', 'OUT_X', { value: true }); cmd('SetOverride', 'AO_X', { value: 50 }); scan(1);
+cmd('ClearOverride', 'AO_X'); scan(1); assert.equal(m.ioOutputs.AO_X, 0);
+cmd('SetCommissioningMode', undefined, { enabled: false }); scan(1); assert.equal(m.ioOutputs.OUT_X, false);
 m.commissioningMode = false;
 
 // master VFD, sequenced like the PLC's micros VFD: starter first, VFD 0.7 s after the starter is confirmed, drops with the
