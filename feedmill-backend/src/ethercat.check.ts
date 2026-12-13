@@ -62,6 +62,11 @@ assert.equal(cardsFromRack([1, 2, 3, 4].map(i => outE(uo(1), 16, i)), [null, 0x0
 const unmapped = cardsFromRack([], [null, 0x00223205], 1);
 assert.equal(unmapped.cards[0].model, 'NX-DA3205'); assert.match(unmapped.warnings[0], /no I\/O data.*0x00223205/);
 
+// the RS1201's output word (unit 3) must not be handed to the analog output card at unit 5: AO ch 0 is 0x7080, not 0x7040
+const mixed = allocateRackEntries([card(3, 'NX-RS1201'), card(5, 'NX-DA3205')], rs(3),
+  [outE(uo(3), 16), ...[1, 2, 3, 4].map(i => outE(uo(5), 16, i))]);
+assert.deepEqual(mixed.get(5)!.pdoEntries!.map(x => [x.index, x.subindex]), [1, 2, 3, 4].map(i => [uo(5), i]));
+
 // a scale ID with a space would make the daemon reject io.conf and exit: the scale is left out instead
 const om: any = { couplerType: 'NX-ECC', eccModel: 'NX-ECC203', cycleTimeUs: 5000, cards: [card(1, 'NX-RS1201')], discoveredRack: { productId: 1, inputEntries: rs(1), outputEntries: [] } };
 const badId = generateIoConf(om, [], [], [{ id: 'SC 2', name: 'S', connectionType: 'rs1201', rackSlot: 1 } as any]);

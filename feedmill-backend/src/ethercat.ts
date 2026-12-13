@@ -169,34 +169,28 @@ interface SlotAllocation {
 // one entry PER CHANNEL (unverified — no real analog dump seen yet, but
 // unlike digital bits, analog values can't share a word).
 export function allocateRackEntries(cards: IoRackCard[], inputEntries: PdoEntry[], outputEntries: PdoEntry[]): Map<number, SlotAllocation> {
-  const sorted = [...cards].sort((a, b) => a.slot - b.slot);
-  let inIdx = 0, outIdx = 0;
   const bySlot = new Map<number, SlotAllocation>();
-  for (const card of sorted) {
+  for (const card of cards) {
     const def = NX_CARD_CATALOG.find(d => d.model === card.model);
     if (!def) { bySlot.set(card.slot, { status: 'mismatch' }); continue; }
     if (def.category === 'power') { bySlot.set(card.slot, { status: 'ok' }); continue; }
     const isInput = def.category === 'DI' || def.category === 'AI' || def.category === 'scale';
-    const pool = isInput ? inputEntries : outputEntries;
-    const start = isInput ? inIdx : outIdx;
+    // Unit n's objects sit in their own 0x20-wide block, base + (n - 1) * 0x20 (W519 A-7-3). Matching by address, not by
+    // order, keeps a card off another unit's data (the RS1201 has an output word although it is not an output card).
+    const base = (isInput ? 0x6000 : 0x7000) + (card.slot - 1) * 0x20;
+    const pool = (isInput ? inputEntries : outputEntries).filter(e => e.index >= base && e.index < base + 0x20);
     // W521: 8/16/32-point digital cards expose ONE packed BYTE/WORD/DWORD entry,
     // but 2/4-point cards (NX-IA3117, NX-OC2633...) expose one 1-bit BOOL entry
     // per point — so consume entries until their bits cover the card's points.
     let take = def.points;
-    // W565 §6-2-1 default input map: +0 Detection Status, +1 Executing Status, +2 Gross Weight DINT. On a Slave Terminal each NX
-    // unit's data objects sit in their own 0x20-wide block, 0x6000 + (unit number - 1) * 0x20 (W519 A-7-3), so only the offset
-    // inside the block is fixed, never the absolute index. A unit consumes every entry of its block (calibration entries can be added).
-    if (def.category === 'scale') {
-      const block = (i: number) => i >> 5;
-      take = 0;
-      while (start + take < pool.length && block(pool[start + take].index) === block(pool[start].index)) take++;
-    }
+    // W565 §6-2-1 default input map: +0 Detection Status, +1 Executing Status, +2 Gross Weight DINT. An RS1201 consumes
+    // every entry of its block (calibration entries can be added).
+    if (def.category === 'scale') take = pool.length;
     if (def.category === 'DI' || def.category === 'DO') {
       take = 0;
-      for (let bits = 0; bits < def.points && start + take < pool.length; take++) bits += pool[start + take].bits;
+      for (let bits = 0; bits < def.points && take < pool.length; take++) bits += pool[take].bits;
     }
-    const slice = pool.slice(start, start + take);
-    if (isInput) inIdx += take; else outIdx += take;
+    const slice = pool.slice(0, take);
     const covered = def.category === 'DI' || def.category === 'DO'
       ? slice.reduce((n, e) => n + e.bits, 0) >= def.points
       : def.category === 'scale'
